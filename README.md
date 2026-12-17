@@ -56,15 +56,36 @@ Close open files and press **Ctrl+C** in that terminal or run `dotnet run -- unm
 
 ```text
 SteamFS login | logout
-SteamFS library <drive:> [--qr]
+SteamFS library <drive:> [--qr] [--profiles|--prepare=<app-id>]
 SteamFS unmount <drive:>
-SteamFS <game|check-game> <app-id> <drive:> [--qr]
+SteamFS game <app-id> <drive:> [--qr] [--profiles]
+SteamFS check-game <app-id> <drive:> [--qr]
 SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]
 ```
 
 - `game` and `check-game` show a single app using the library layout. `mount` and `check` put a single depot at the drive root. These commands default to anonymous access. Another test pair is `1007 1004` for the [Windows Steamworks redistributables](https://steamdb.info/app/1007/depots/).
 - For a depot licensed to your own account, append `--qr` in a private, interactive terminal. Scan the challenge in Steam Guard and review the sign-in request. SteamFS asks for a nonpersistent session and saves no credentials or tokens in this mode.
 - Only the current public branch of a directly listed depot is supported. A free store listing does not necessarily grant anonymous download access. Steam must issue a depot key and authorize the manifest. Use only content you have permission to access. Review the [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/), including third-party software and automation restrictions, and any game-specific terms. This project has no Valve endorsement.
+
+## Learn launch reads
+
+Profiles are opt-in. Mount, start a game from its `Files` folder, reach the desired menu or map, close the game and unmount cleanly.
+
+```powershell
+dotnet run -c Release -- library S: --profiles
+```
+
+The next mount with `--profiles` uses that order to fetch likely chunks in parallel from Steam. A single executable icon probe does not trigger replay. The reader starts after observing at least four distinct chunks and a second file with different contents. It can run up to 3 GiB ahead, bounded by half the current buffer budget. Incorrect predictions consume bandwidth and can be evicted. Reads always use the selected manifests and local changes.
+
+To begin downloading a known game's launch data as soon as the drive mounts, specify its app ID. This also enables profiles. For CS2, run
+
+```powershell
+dotnet run -c Release -- library S: --prepare=730
+```
+
+Preparation can fill up to three quarters of the current RAM budget. You can start playing while it runs. The preparation time counts toward the total time from mount to play. On a new build with no matching profile, launch normally to train it.
+
+Each app has one local profile per SteamFS account or anonymous session group in `%LOCALAPPDATA%\SteamFS\profiles\<SteamID or anonymous>\<AppID>.launch`. The first five minutes after the first executable read can record up to 16,384 unique chunk references. Each contains a manifest file hash and a chunk number. Prefetches do not train the profile. Other programs reading the same game during this period can influence the result. The profile contains a fingerprint of the ordered depot versions, so an update invalidates it. It contains no game bytes, login data or command line. To forget a profile, unmount and delete its `.launch` file. Saves are separate.
 
 ## Local writes
 
@@ -84,7 +105,7 @@ SteamFS keeps an SQLite database in `%LOCALAPPDATA%\SteamFS\overlays\<SteamID>\c
 1. SteamFS resolves up to four depots at once, preserving the original mount order. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client and distributes overlapping requests across up to four eligible Steam hosts. Transient errors get up to three attempts. Remount to refresh the manifest or recover a lost session.
 2. `DepotVolume` builds a case-insensitive directory tree with 64-bit sizes. Enumeration and metadata queries require no asset data. Links, conflicting paths and unsupported chunk layouts fail at mount time. Timestamps use the manifest creation time.
 3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. SteamKit2 processes each complete chunk, checking decompressed length and Adler-32. Reads stop at EOF.
-4. Up to 16 parallel transfers share a decoded buffer budget including active downloads. Every three seconds SteamFS checks available physical memory plus the buffers it can reclaim. It targets 80% of the amount above 4 GiB, bounded between 32 MiB and 8 GiB. It allocates buffers on demand, preferentially evicts unused predictions and cuts the target further when Windows reports under 2 GiB available. Active requests can finish as the budget shrinks. Eviction and unmount clear the buffers. SteamFS writes no downloaded asset cache or launch history to disk.
+4. Up to 16 parallel transfers share a decoded buffer budget including active downloads. Every three seconds SteamFS checks available physical memory plus the buffers it can reclaim. It targets 80% of the amount above 4 GiB, bounded between 32 MiB and 8 GiB. It allocates buffers on demand, preferentially evicts unused predictions and cuts the target further when Windows reports under 2 GiB available. Active requests can finish as the budget shrinks. Eviction and unmount clear the buffers. SteamFS writes no downloaded asset cache to disk.
 
 Sequential reads can request up to ten following chunks. Reads of executables, DLLs and VPK indexes also get short read-ahead. For Windows games, SteamFS parses executable imports and looks up nearby DLLs in the same manifest directory. This is a hint, since an executable cannot predict every dynamic load or map selection. CS2 also has a specific VPK index reader for HUD icons. Opening an executable for icon extraction can trigger these reads.
 

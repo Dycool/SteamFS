@@ -129,6 +129,22 @@ internal sealed class ChunkReader(DownloadChunk? download = null, int parallelis
     }
     internal Task WarmAsync(DepotFile file, int index) => CopyAsync(file, file.Chunks[index], 0, 0, 0, null);
     private readonly List<Task> warmups = [];
+    private readonly CancellationTokenSource stop = new();
+    internal long LookAhead => Math.Min(3072L * MiB, Interlocked.Read(ref budget) / 2);
+    internal long PrepareLimit => Interlocked.Read(ref budget) * 3 / 4;
+    internal void Replay(LaunchProfile profile, bool prepare = false)
+    {
+        lock (pending)
+        {
+            if (closed) return;
+            warmups.Add(Task.Run(async () =>
+            {
+                try { await profile.ReplayAsync(this, stop.Token, prepare); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                catch (Exception e) { Console.Error.WriteLine($"Launch prefetch unavailable ({e.GetType().Name})."); }
+            }));
+        }
+    }
     internal void StartWarmup(VolumeTree.Entry exe)
     {
         lock (pending)
@@ -400,6 +416,7 @@ internal sealed class ChunkReader(DownloadChunk? download = null, int parallelis
     public void Dispose()
     {
         monitor?.Dispose();
+        stop.Cancel();
         Task[] running;
         lock (pending)
         {

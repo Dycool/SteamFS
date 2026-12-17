@@ -44,6 +44,11 @@ if (args is ["login"] or ["logout"])
     }
 }
 
+uint prepare = 0;
+bool preloading = args.LastOrDefault()?.StartsWith("--prepare=", StringComparison.Ordinal) == true &&
+    args[0] == "library" && uint.TryParse(args[^1]["--prepare=".Length..], out prepare) && prepare > 0;
+bool learn = preloading || (args.LastOrDefault() == "--profiles" && args[0] is "library" or "game");
+if (learn) args = args[..^1];
 bool qr = args.LastOrDefault() == "--qr";
 if (qr) args = args[..^1];
 bool library = args is ["library", _];
@@ -55,9 +60,10 @@ if (!(library || (gameMode && uint.TryParse(args[1], out appId))
     || args[^1].Length != 2 || !char.IsAsciiLetter(args[^1][0]) || args[^1][1] != ':')
 {
     Console.Error.WriteLine("Usage: SteamFS login | logout");
-    Console.Error.WriteLine("       SteamFS library <drive:> [--qr]");
+    Console.Error.WriteLine("       SteamFS library <drive:> [--qr] [--profiles|--prepare=<app-id>]");
     Console.Error.WriteLine("       SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]");
-    Console.Error.WriteLine("       SteamFS <game|check-game> <app-id> <drive:> [--qr]");
+    Console.Error.WriteLine("       SteamFS game <app-id> <drive:> [--qr] [--profiles]");
+    Console.Error.WriteLine("       SteamFS check-game <app-id> <drive:> [--qr]");
     return 2;
 }
 
@@ -75,10 +81,13 @@ try
     var saved = library && !qr ? SessionStore.Current.Load() : null;
     await session.ConnectAsync(qr, saved);
     using var reader = ChunkReader.Streaming();
+    var profiles = learn ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SteamFS", "profiles", session.Profile) : null;
     using var changes = library || args[0] == "game" ? new Overlay(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SteamFS", "overlays", session.Profile)) : null;
     VolumeTree tree;
+    string? prepareFolder = null;
     List<MountedDepot> depots = [];
     string checkRoot = root;
     if (library)
@@ -86,12 +95,18 @@ try
         bool authenticated = qr || saved != null;
         var games = authenticated ? await session.GamesAsync() : await session.LocalGamesAsync();
         Console.WriteLine($"{games.Length} games in the {(authenticated ? "account" : "local")} catalog.");
-        tree = VolumeTree.Library(games, session.OpenGameAsync, changes, drive);
+        tree = VolumeTree.Library(games, session.OpenGameAsync, changes, drive, profiles);
+        if (preloading)
+        {
+            var title = games.FirstOrDefault(g => g.Id == prepare)
+                ?? throw new IOException("Requested app is absent from the catalog.");
+            prepareFolder = Path.Combine(@"\", title.Folder, "Files");
+        }
     }
     else if (gameMode)
     {
         var game = new Game(appId, "App");
-        tree = VolumeTree.Library([game], async id => depots = await session.OpenGameAsync(id), changes, drive);
+        tree = VolumeTree.Library([game], async id => depots = await session.OpenGameAsync(id), changes, drive, profiles);
         checkRoot = Path.Combine(root, game.Folder, "Files");
     }
     else
@@ -118,12 +133,23 @@ try
             Console.WriteLine("Press Ctrl+C to unmount.");
             using var report = new Timer(_ => Console.WriteLine($"{DateTime.Now:HH:mm:ss} {reader.Statistics}"),
                 null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+            if (prepareFolder != null)
+            {
+                try
+                {
+                    var gameTree = await tree.Find(prepareFolder)!.Subtree!.Value;
+                    if (gameTree.Profile is { Count: > 0 } plan) plan.Prepare(reader);
+                    else Console.WriteLine("No matching launch profile. Launch once to learn it.");
+                }
+                catch (Exception ex) { Console.Error.WriteLine($"Preparation unavailable ({ex.GetType().Name})."); }
+            }
             stop.WaitOne();
         }
     }
     finally
     {
         host.Unmount();
+        tree.SaveProfiles();
         Console.WriteLine($"Unmounted. WinFsp: {reader.Statistics}.");
         using var process = Process.GetCurrentProcess();
         Console.WriteLine($"Peak process working set: {process.PeakWorkingSet64:N0} bytes.");

@@ -118,6 +118,7 @@ internal sealed partial class DepotVolume : FileSystemBase
         if (file == null) return STATUS_FILE_IS_A_DIRECTORY;
         if (length == 0) return STATUS_SUCCESS;
         if (offset >= file.Size) return STATUS_END_OF_FILE;
+        entry.Owner.Profile?.Record(file, offset, length, reader);
         if (entry.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             && Interlocked.Exchange(ref entry.WarmStarted, 1) == 0)
             reader.StartWarmup(entry);

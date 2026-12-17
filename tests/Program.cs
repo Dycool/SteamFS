@@ -179,6 +179,62 @@ using (var peReader = ChunkReader.Streaming(Fill))
 }
 Console.WriteLine("PASS adaptive budget and Windows executable imports");
 
+await TestLaunchProfile();
+
+static async Task TestLaunchProfile()
+{
+    var dir = Directory.CreateTempSubdirectory("SteamFS-profile-").FullName;
+    var exe = new DepotFile(new FileData { FileName = "game.exe", FileHash = new byte[20],
+        TotalSize = 1, Chunks = [Chunk(0, 1)] });
+    var assets = new DepotFile(new FileData { FileName = "map.dat", FileHash = Enumerable.Repeat((byte)2, 20).ToArray(),
+        TotalSize = 8192, Chunks = Enumerable.Range(0, 8).Select(i => Chunk((ulong)i * 1024, 1024)).ToList() });
+    LaunchProfile Load(string build = "1") => new(dir, 123, build, [exe, assets]);
+    var file = Path.Combine(dir, "123.launch");
+    try
+    {
+        using var training = ChunkReader.Streaming(Fill);
+        var first = Load();
+        first.Record(assets, 0, 50, training);
+        first.Record(exe, 0, 1, training);
+        first.Record(assets, 2047, 2050, training);
+        first.Record(assets, 2047, 2050, training);
+        await training.WarmAsync(assets, 7);
+        first.Save();
+        Assert(new FileInfo(file).Length == 36 + 5 * 24, "Unexpected profile metadata");
+        Assert(Load("2").Count == 0, "Old launch plan reused after update");
+        var next = Load();
+        Assert(next.Count == 5, "Missed a chunk or recorded speculation");
+        var prefetched = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var playback = ChunkReader.Streaming((chunk, data) =>
+        {
+            prefetched.TrySetResult(chunk.Offset);
+            return Fill(chunk, data);
+        });
+        next.Record(exe, 0, 1, playback);
+        Assert(!prefetched.Task.IsCompleted, "Icon probe replayed launch");
+        next.Record(assets, 1024, 3072, playback);
+        Assert(await prefetched.Task.WaitAsync(TimeSpan.FromSeconds(3)) == 4096, "Wrong prediction");
+        await Check(playback, assets, 4096, 32);
+        int prepared = 0;
+        using var prior = ChunkReader.Streaming((chunk, data) =>
+        {
+            Interlocked.Increment(ref prepared);
+            return Fill(chunk, data);
+        });
+        await Load().ReplayAsync(prior, CancellationToken.None, prepare: true);
+        await Check(prior, assets, 2047, 2050);
+        Assert(prepared == 5, "Prepared ranges were fetched again");
+        File.WriteAllBytes(file, [1, 2]);
+        Assert(Load().Count == 0, "Truncated profile accepted");
+        Console.WriteLine("PASS launch metadata, replay, build isolation, icon probe and truncation");
+    }
+    finally
+    {
+        File.Delete(file);
+        Directory.Delete(dir);
+    }
+}
+
 var game = new Game(12, "A: Study/Edition");
 Assert(game.Folder == "A_ Study_Edition [12]", "Unsafe game folder");
 int loaded = 0;

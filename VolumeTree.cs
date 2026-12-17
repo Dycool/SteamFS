@@ -25,13 +25,20 @@ internal sealed partial class VolumeTree
     private static long nextIndex;
     private readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
     public Entry Root { get; }
+    internal LaunchProfile? Profile;
+    internal void SaveProfiles()
+    {
+        foreach (var e in entries.Values)
+            if (e.Subtree is { IsValueCreated: true } tree && tree.Value.IsCompletedSuccessfully)
+                tree.Value.Result.Profile?.Save();
+    }
     private long size;
     public ulong Size => (ulong)Interlocked.Read(ref size);
 
     private VolumeTree(string path, DateTime time) => Root = Add(path, null, time);
 
     public static VolumeTree Library(IEnumerable<Game> games, Func<uint, Task<List<MountedDepot>>> open,
-        Overlay? overlay = null, string? drive = null)
+        Overlay? overlay = null, string? drive = null, string? profiles = null)
     {
         var time = DateTime.UtcNow;
         var tree = new VolumeTree(@"\", time);
@@ -52,9 +59,16 @@ internal sealed partial class VolumeTree
                 await gate.WaitAsync().ConfigureAwait(false);
                 try
                 {
-                    var subtree = FromDepots(files.Path, await open(game.Id).ConfigureAwait(false));
+                    var depots = await open(game.Id).ConfigureAwait(false);
+                    var subtree = FromDepots(files.Path, depots);
                     subtree.AppId = game.Id;
                     if (overlay != null) subtree.Attach(overlay);
+                    if (profiles != null)
+                    {
+                        var build = string.Join(",", depots.Select(d => $"{d.Manifest.DepotID}/{d.Manifest.ManifestGID}"));
+                        subtree.Profile = new LaunchProfile(profiles, game.Id, build,
+                            subtree.entries.Values.Where(e => !e.Modified && e.File != null).Select(e => e.File!));
+                    }
                     Interlocked.Add(ref tree.size, subtree.size);
                     return subtree;
                 }
