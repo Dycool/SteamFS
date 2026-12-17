@@ -80,3 +80,7 @@ The next milestone is a small authorized game with all required Windows depots m
 - [SteamDepotFS](https://github.com/raidertool/SteamDepotFS) already implements a cross-platform read-only Steam filesystem with WinFsp support and bounded disk caching. [MtObject/steamfs](https://github.com/MtObject/steamfs) explores Rust and FUSE. SteamFS focuses on a direct Windows read path with no retained asset cache.
 - [SteamKit2](https://github.com/SteamRE/SteamKit) supplies login, product metadata and CDN decoding. [DepotDownloader](https://github.com/SteamRE/DepotDownloader) provides a reference for server selection and authorization. [ValvePython](https://github.com/ValvePython/steam/blob/master/steam/client/cdn.py) shows range selection, and [rclone mount](https://rclone.org/commands/rclone_mount/) documents cache trade-offs.
 - [QRCoder](https://github.com/codebude/QRCoder) renders the optional sign-in challenge. [WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp) supplies the Windows filesystem interface.
+
+## License
+
+SteamFS source code is available under the [MIT License](LICENSE). This license grants no rights to Steam content. Dependencies retain their own terms, including [WinFsp's GPLv3 license with a FLOSS exception](https://github.com/winfsp/winfsp/blob/master/License.txt), [SteamKit2's LGPL license](https://github.com/SteamRE/SteamKit/blob/3.5.0/SteamKit2/SteamKit2/license.txt), and [QRCoder's MIT license](https://github.com/codebude/QRCoder/blob/master/LICENSE.txt).
