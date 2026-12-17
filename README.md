@@ -16,9 +16,15 @@ From the repository root, pick a free drive letter and run
 dotnet run -- library S:
 ```
 
-Open the drive in Explorer. The default uses the running Steam profile's library cache filenames and local Steam installation records. It requests public title metadata from Steam in batches and mounts folders named `Title [AppID]`. No separate account sign-in is needed. The list can include stale entries, demos and other installed titles, and miss games without local metadata. It is not proof of ownership.
+Open the drive in Explorer. Without a saved session, SteamFS uses the running Steam profile's library cache filenames and local Steam installation records. It requests public title metadata from Steam in batches and mounts folders named `Title [AppID]`. No separate account sign-in is needed. The list can include stale entries, demos and other installed titles, and miss games without local metadata. It is not proof of ownership.
 
-This mode contacts Steam anonymously. It cannot inherit the desktop client's download authorization. For an account catalog including played free games and family licenses, use `dotnet run -- library S: --qr` and approve the Steam Guard request in a private terminal. SteamFS does not read the Steam client's saved authentication tokens. In either mode, automatic selection skips depots for which Steam denies access, so the resulting game folder may be incomplete.
+### Remember a SteamFS sign-in
+
+Run `dotnet run -- login` in a private terminal, scan the QR code in Steam Guard and approve the SteamFS sign-in. Future `library` mounts reuse this account until Steam expires or revokes the session. Remount any existing drive to switch accounts. Repeat `login` to renew or replace the session.
+
+SteamFS saves only the account name and refresh token in `%LOCALAPPDATA%\SteamFS\session.bin`, encrypted with [Windows DPAPI](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.protecteddata) for the current Windows user. Other programs running as that user may decrypt it. Use this only on a trusted Windows profile. The saved account remains selected even if the desktop Steam account changes. Run `dotnet run -- logout` to remove the local session and unmount active drives to close existing connections. Local deletion does not revoke a token at Steam.
+
+For a single sign-in without saving or replacing a session, use `dotnet run -- library S: --qr`. Account mode requests played free games and family licenses too. SteamFS does not read the Steam client's saved authentication tokens. In either mode, automatic selection skips depots for which Steam denies access, so the resulting game folder may be incomplete.
 
 | Inside each game | What happens |
 | --- | --- |
@@ -49,6 +55,7 @@ dotnet run --no-build -- game 232250 S:
 Close open files and press **Ctrl+C** in that terminal or run `dotnet run -- unmount S:` from another terminal. An occupied letter is rejected. SteamFS leaves existing Steam libraries and installation records alone.
 
 ```text
+SteamFS login | logout
 SteamFS library <drive:> [--qr]
 SteamFS unmount <drive:>
 SteamFS <game|check-game> <app-id> <drive:> [--qr]

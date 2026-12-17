@@ -15,11 +15,12 @@ internal sealed class SteamSession : IDisposable
     private readonly ConcurrentBag<SteamDepot> opened = new();
     private Client cdn = null!;
 
-    public async Task ConnectAsync(bool qr)
+    public async Task ConnectAsync(bool qr, SteamLogin? saved = null, bool remember = false)
     {
+        SteamLogin? loginData = saved;
         if (qr && Console.IsOutputRedirected)
             throw new InvalidOperationException("QR login requires an interactive terminal.");
-        Console.WriteLine(qr ? "Connecting to Steam..." : "Connecting to Steam anonymously...");
+        Console.WriteLine(qr || saved != null ? "Connecting to Steam..." : "Connecting to Steam anonymously...");
         steam.Connect();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(qr ? 180 : 45));
         while (true)
@@ -27,14 +28,23 @@ internal sealed class SteamSession : IDisposable
             switch (await steam.WaitForCallbackAsync(timeout.Token))
             {
                 case SteamClient.ConnectedCallback:
-                    if (qr) await SignInAsync(timeout.Token);
-                    else steam.GetHandler<SteamUser>()!.LogOnAnonymous();
+                    if (qr) loginData = await SignInAsync(remember, timeout.Token);
+                    var user = steam.GetHandler<SteamUser>()!;
+                    if (loginData == null) user.LogOnAnonymous();
+                    else user.LogOn(new SteamUser.LogOnDetails
+                    {
+                        Username = loginData.Account, AccessToken = loginData.Token,
+                        ShouldRememberPassword = remember || saved != null,
+                        LoginID = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue)
+                    });
                     continue;
                 case SteamClient.DisconnectedCallback:
                     throw new IOException("Steam disconnected before login.");
                 case SteamUser.LoggedOnCallback login:
                     if (login.Result != EResult.OK)
-                        throw new IOException($"Steam login failed ({login.Result}).");
+                        throw new IOException($"Steam login failed ({login.Result})." +
+                            (saved != null ? " Run SteamFS login to renew the session." : ""));
+                    if (remember && qr) SessionStore.Current.Save(loginData!);
                     break;
                 default:
                     continue;
@@ -46,11 +56,11 @@ internal sealed class SteamSession : IDisposable
         cdn = new Client(steam);
     }
 
-    private async Task SignInAsync(CancellationToken cancellation)
+    private async Task<SteamLogin> SignInAsync(bool remember, CancellationToken cancellation)
     {
         var session = await steam.Authentication.BeginAuthSessionViaQRAsync(new AuthSessionDetails
         {
-            DeviceFriendlyName = "SteamFS", IsPersistentSession = false
+            DeviceFriendlyName = "SteamFS", IsPersistentSession = remember
         });
         void Draw()
         {
@@ -64,11 +74,7 @@ internal sealed class SteamSession : IDisposable
         session.ChallengeURLChanged = Draw;
         Draw();
         var auth = await session.PollingWaitForResultAsync(cancellation);
-        steam.GetHandler<SteamUser>()!.LogOn(new SteamUser.LogOnDetails
-        {
-            Username = auth.AccountName, AccessToken = auth.RefreshToken,
-            LoginID = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue)
-        });
+        return new SteamLogin(auth.AccountName, auth.RefreshToken);
     }
 
     private async Task DrainCallbacksAsync(CancellationToken cancellation)

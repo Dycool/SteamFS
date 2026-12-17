@@ -129,7 +129,7 @@ internal sealed class VolumeTree
         ulong size = file?.Size ?? (ulong)(shortcut?.Length ?? 0);
         var info = new FileInfo
         {
-            FileAttributes = (uint)(file == null && shortcut == null ? FileAttributes.Directory : FileAttributes.ReadOnly),
+            FileAttributes = (uint)(file == null && shortcut == null ? FileAttributes.Directory | FileAttributes.NotContentIndexed : FileAttributes.ReadOnly),
             CreationTime = timestamp, LastAccessTime = timestamp, LastWriteTime = timestamp, ChangeTime = timestamp,
             FileSize = size, AllocationSize = (size + 4095) & ~4095UL,
             IndexNumber = (ulong)Interlocked.Increment(ref nextIndex)

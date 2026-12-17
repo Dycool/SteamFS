@@ -20,6 +20,30 @@ if (args is ["unmount", { Length: 2 } letter] && char.IsAsciiLetter(letter[0]) &
     return 0;
 }
 
+if (args is ["login"] or ["logout"])
+{
+    try
+    {
+        if (args[0] == "logout")
+        {
+            SessionStore.Current.Forget();
+            Console.WriteLine("Local session removed. Unmount existing drives to end their connections.");
+        }
+        else
+        {
+            using var login = new SteamSession();
+            await login.ConnectAsync(qr: true, remember: true);
+            Console.WriteLine("Session saved for this Windows user. Remount to use it.");
+        }
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"SteamFS {args[0]} failed ({ex.GetType().Name}).");
+        return 1;
+    }
+}
+
 bool qr = args.LastOrDefault() == "--qr";
 if (qr) args = args[..^1];
 bool library = args is ["library", _];
@@ -30,7 +54,8 @@ if (!(library || (gameMode && uint.TryParse(args[1], out appId))
         && uint.TryParse(args[2], out depotId)))
     || args[^1].Length != 2 || !char.IsAsciiLetter(args[^1][0]) || args[^1][1] != ':')
 {
-    Console.Error.WriteLine("Usage: SteamFS library <drive:> [--qr]");
+    Console.Error.WriteLine("Usage: SteamFS login | logout");
+    Console.Error.WriteLine("       SteamFS library <drive:> [--qr]");
     Console.Error.WriteLine("       SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]");
     Console.Error.WriteLine("       SteamFS <game|check-game> <app-id> <drive:> [--qr]");
     return 2;
@@ -47,15 +72,17 @@ if (Directory.GetLogicalDrives().Contains(root, StringComparer.OrdinalIgnoreCase
 try
 {
     using var session = new SteamSession();
-    await session.ConnectAsync(qr);
+    var saved = library && !qr ? SessionStore.Current.Load() : null;
+    await session.ConnectAsync(qr, saved);
     var reader = new ChunkReader();
     VolumeTree tree;
     List<MountedDepot> depots = [];
     string checkRoot = root;
     if (library)
     {
-        var games = qr ? await session.GamesAsync() : await session.LocalGamesAsync();
-        Console.WriteLine($"{games.Length} games in the {(qr ? "account" : "local")} catalog.");
+        bool authenticated = qr || saved != null;
+        var games = authenticated ? await session.GamesAsync() : await session.LocalGamesAsync();
+        Console.WriteLine($"{games.Length} games in the {(authenticated ? "account" : "local")} catalog.");
         tree = VolumeTree.Library(games, session.OpenGameAsync);
     }
     else if (gameMode)
@@ -72,7 +99,7 @@ try
     using var host = new FileSystemHost(new DepotVolume(tree, reader));
     using var stop = new EventWaitHandle(false, EventResetMode.ManualReset, StopEvent(drive[0]));
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Set(); };
-    int status = host.Mount(drive, null, true, 0);
+    int status = host.Mount(drive, null, false, 0);
     if (status < 0) throw new IOException($"WinFsp mount failed (0x{status:X8}).");
     try
     {

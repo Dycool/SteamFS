@@ -20,6 +20,25 @@ static void Assert(bool condition, string message)
     if (!condition) throw new Exception(message);
 }
 
+var sessionPath = Path.Combine(Path.GetTempPath(), $"steamfs-test-{Guid.NewGuid():N}.bin");
+var store = new SessionStore(sessionPath);
+try
+{
+    Assert(store.Load() == null, "Unexpected test session");
+    store.Save(new SteamLogin("test-account", "dummy-refresh-token"));
+    Assert(!System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(sessionPath)).Contains("dummy-refresh-token"),
+        "Unprotected session");
+    Assert(store.Load() is { Account: "test-account", Token: "dummy-refresh-token" }, "Session round trip");
+    store.Save(new SteamLogin("other", "replacement"));
+    Assert(store.Load()?.Token == "replacement", "Session replacement");
+    File.WriteAllBytes(sessionPath, [1, 2, 3]);
+    try { store.Load(); throw new Exception("Corrupt session accepted"); }
+    catch (InvalidDataException) { }
+}
+finally { store.Forget(); }
+Assert(!File.Exists(sessionPath), "Test session still present");
+Console.WriteLine("PASS Windows session encryption, replacement, corruption and logout");
+
 static ChunkData Chunk(ulong offset, uint size) => new(new byte[20], 0, offset, size, size);
 
 static Task<int> Fill(ChunkData chunk, byte[] buffer)
@@ -165,7 +184,7 @@ static void TestDrive(string drive)
         return Task.FromResult<List<MountedDepot>>([depot]);
     });
     using var host = new FileSystemHost(new DepotVolume(tree, reader));
-    Assert(host.Mount(drive, null, true, 0) >= 0, "Mount failed");
+    Assert(host.Mount(drive, null, false, 0) >= 0, "Mount failed");
     try
     {
         string title = Path.Combine(root, game.Folder);
