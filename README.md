@@ -158,6 +158,28 @@ On 17 December 2026, build `27459479`, content depot `2347770`, manifest `293717
 
 WinFsp served 1,089,265 bytes in 32 requests. SteamFS fetched 37 chunks totaling 21,750,752 compressed payload bytes. Windows can issue more reads than the test requests, and a tiny read can require an entire chunk. Timings include normal OS caching, with the local read first and no cache flushing. These samples measure correctness and latency for specific ranges, not whole-file equality or gameplay performance.
 
+### CS2 launch and random reads on 17 December 2026
+
+These are individual Windows runs on a 1 Gbps connection with different reader builds. Each started with a fresh SteamFS mount. The timer starts at process creation after depot resolution and ends at CS2's loading-screen to in-game transition. The command line was `cs2.exe -novid -condebug +map de_mirage` from the virtual drive. Windows caches were left intact.
+
+| Reader during test | Launch to Mirage request | Request to in-game | Total |
+| --- | ---: | ---: | ---: |
+| Initial adaptive RAM build | 118 s | 101 s | 219 s |
+| Buffer reuse and DLL prefetch | 102 s | 89 s | 191 s |
+| Launch profile recording, empty profile | 141 s | 86 s | 227 s |
+
+The recording run reached in-game state one second after the last sample shown here. SteamFS had returned 5.68 GB across 38,731 reads. Successful CDN transfers totaled 4,564 MiB compressed, including 5 MiB of repeat transfers. Distinct requested chunks accounted for 4,104 MiB compressed, or about 34.4 seconds at an ideal 1 Gbps. The decoded window held 5,540 MiB. This run measured training only. Profile replay and advance preparation have no measured game launch time yet. No run reached 30 seconds.
+
+An independent installed-copy comparison during development used four eligible CDN hosts and an asynchronous Windows handle. Each group had 32 reads of 4 KiB.
+
+| Dust II read group | Median | p95 |
+| --- | ---: | ---: |
+| Serial | 27.06 ms | 33.66 ms |
+| Parallel, up to 12 concurrent | 303.93 ms | 356.76 ms |
+| Different offsets in previously read chunks | 0.06 ms | 0.10 ms |
+
+All 96 reads, the 24 standard checks and 831 archived HUD/UI icon ranges matched the installation. Comparing 64 MiB sequentially yielded 76.54 MiB/s of logical throughput including local reads. Matching icon bytes does not verify every icon rendered. These measurements came from an intermediate build and can vary with CDN load and Windows caching.
+
 ## Local tests
 
 ```powershell
