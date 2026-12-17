@@ -1,0 +1,156 @@
+using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
+using Fsp;
+using Microsoft.Win32;
+using SteamFS;
+using SteamKit2;
+
+internal static class Cs2Comparison
+{
+    private const uint AppId = 730, DepotId = 2347770;
+    private static readonly string[] Paths =
+    [
+        @"game\csgo\pak01_000.vpk",
+        @"game\csgo\pak01_dir.vpk",
+        @"game\csgo\maps\de_dust2.vpk",
+        @"game\core\pak01_000.vpk"
+    ];
+
+    public static async Task RunAsync(string[] args)
+    {
+        if (args.Length is < 2 or > 3 || args[1].Length != 2 || !char.IsAsciiLetter(args[1][0]) || args[1][1] != ':')
+            throw new ArgumentException("Usage: dotnet run --project tests -- cs2 S: [path-to-appmanifest_730.acf]");
+        string drive = args[1].ToUpperInvariant();
+        string root = drive + @"\";
+        if (Directory.GetLogicalDrives().Contains(root, StringComparer.OrdinalIgnoreCase))
+            throw new IOException("Drive already in use.");
+        string acf = args.Length == 3 ? Path.GetFullPath(args[2]) : FindInstall();
+        var state = ReadState(acf);
+        string folder = state["installdir"].Value ?? throw new InvalidDataException("Missing install directory.");
+        if (folder != Path.GetFileName(folder) || folder is "." or ".." or "")
+            throw new InvalidDataException("Invalid install directory.");
+        string local = Path.Combine(Path.GetDirectoryName(acf)!, "common", folder);
+        string build = state["buildid"].Value ?? throw new InvalidDataException("Missing CS2 build number.");
+        ulong installed = state["InstalledDepots"][DepotId.ToString()]["manifest"].AsUnsignedLong();
+        Console.WriteLine($"CS2 build {build}, installed depot {DepotId}, manifest {installed}.");
+
+        using var session = new SteamSession();
+        await session.ConnectAsync(false);
+        var depot = await session.OpenAsync(AppId, DepotId);
+        if (depot.Manifest.ManifestGID != installed)
+            throw new InvalidDataException("Installed and live manifest IDs differ. No byte comparison made.");
+
+        var reader = new ChunkReader();
+        var tree = VolumeTree.FromDepots(@"\", [depot]);
+        using var host = new FileSystemHost(new DepotVolume(tree, reader));
+        int status = host.Mount(drive, null, true, 0);
+        if (status < 0) throw new IOException($"WinFsp mount failed (0x{status:X8}).");
+        var samples = new List<(int Bytes, double Local, double Remote)>();
+        try
+        {
+            foreach (string path in Paths)
+            {
+                var file = tree.Find(@"\" + path)?.File ?? throw new FileNotFoundException($"Missing in depot: {path}");
+                Compare(local, root, path, file, samples);
+            }
+            var after = ReadState(acf);
+            if (after["buildid"].AsString() != build ||
+                after["InstalledDepots"][DepotId.ToString()]["manifest"].AsUnsignedLong() != installed)
+                throw new IOException("CS2 updated during comparison. Discard these measurements.");
+            Console.WriteLine($"PASS {samples.Count} matched ranges, {samples.Sum(s => s.Bytes)} bytes across {Paths.Length} VPK files.");
+            Console.WriteLine($"Read time excluding opens: local {samples.Sum(s => s.Local):F3} ms, SteamFS {samples.Sum(s => s.Remote):F3} ms.");
+        }
+        finally
+        {
+            host.Unmount();
+            Console.WriteLine($"Unmounted. WinFsp: {reader.Statistics}.");
+        }
+    }
+
+    private static string FindInstall()
+    {
+        string steam = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam");
+        var libraries = KeyValue.LoadAsText(Path.Combine(steam, "steamapps", "libraryfolders.vdf"));
+        var paths = libraries?.Children.Select(c => c["path"].Value).OfType<string>() ?? [];
+        foreach (var library in paths.Prepend(steam))
+        {
+            string candidate = Path.Combine(library, "steamapps", "appmanifest_730.acf");
+            if (File.Exists(candidate)) return candidate;
+        }
+        throw new FileNotFoundException("Cannot locate CS2. Supply the path to appmanifest_730.acf.");
+    }
+
+    private static KeyValue ReadState(string path)
+    {
+        var state = KeyValue.LoadAsText(path);
+        if (state == null || state["appid"].AsUnsignedInteger() != AppId || state["StateFlags"].AsUnsignedInteger() != 4)
+            throw new InvalidDataException("Expected a fully installed, idle CS2 build.");
+        return state;
+    }
+
+    private static FileStream Open(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.RandomAccess);
+
+    private static void Compare(string localRoot, string remoteRoot, string path, DepotFile file,
+        List<(int Bytes, double Local, double Remote)> samples)
+    {
+        long start = Stopwatch.GetTimestamp();
+        using var local = Open(Path.Combine(localRoot, path));
+        double localOpen = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        start = Stopwatch.GetTimestamp();
+        using var remote = Open(Path.Combine(remoteRoot, path));
+        double remoteOpen = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        Console.WriteLine($"{path} ({file.Size} bytes) open local {localOpen:F3} ms, SteamFS {remoteOpen:F3} ms.");
+        if (local.Length != remote.Length || (ulong)local.Length != file.Size || file.Chunks.Count < 2)
+            throw new InvalidDataException($"Size mismatch or no internal chunk boundary in {path}.");
+
+        var mid = file.Chunks[file.Chunks.Count / 2];
+        long boundary = (long)mid.Offset;
+        long interior = boundary + mid.UncompressedLength / 2;
+        Sample("header", 0, 4096);
+        Sample("interior", interior, 4096);
+        Sample("boundary", boundary - 2048, 4096);
+        Sample("mapped", local.Length / 3, 65536, mapped: true);
+        Sample("tail", local.Length - 137, 4096);
+        Sample("EOF", local.Length, 4096);
+
+        void Sample(string label, long offset, int length, bool mapped = false)
+        {
+            var a = new byte[length];
+            var b = new byte[length];
+            var (n, localMs) = Read(local, a, offset, mapped);
+            var (m, remoteMs) = Read(remote, b, offset, mapped);
+            if (n != Math.Min(length, local.Length - offset) || m != n)
+                throw new InvalidDataException($"Unexpected byte count at {path}+{offset}: local {n}, SteamFS {m}.");
+            if (!a.AsSpan(0, n).SequenceEqual(b.AsSpan(0, n)))
+            {
+                int i = 0;
+                while (a[i] == b[i]) i++;
+                throw new InvalidDataException($"Byte mismatch at {path}+{offset + i}.");
+            }
+            samples.Add((n, localMs, remoteMs));
+            Console.WriteLine($"  {label,-8} offset {offset,10}, {n,5} bytes, local {localMs,8:F3} ms, SteamFS {remoteMs,9:F3} ms");
+        }
+    }
+
+    private static (int, double) Read(FileStream stream, byte[] buffer, long offset, bool mapped)
+    {
+        long start = Stopwatch.GetTimestamp();
+        int n;
+        if (mapped)
+        {
+            using var map = MemoryMappedFile.CreateFromFile(stream, null, 0, MemoryMappedFileAccess.Read,
+                HandleInheritability.None, true);
+            using var view = map.CreateViewStream(offset, buffer.Length, MemoryMappedFileAccess.Read);
+            view.ReadExactly(buffer);
+            n = buffer.Length;
+        }
+        else
+        {
+            stream.Position = offset;
+            n = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+        }
+        return (n, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+    }
+}

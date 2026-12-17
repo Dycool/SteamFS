@@ -87,6 +87,29 @@ Payload counts use manifest compressed lengths and exclude metadata, protocol ov
 
 The separate `check-game 232250 S:` test resolved both the common assets (232250) and Windows binaries (232255). It listed seven entries under `Files` before any chunk downloads and passed the range, mapping and hash checks.
 
+## Compare with an installed copy of Counter-Strike 2
+
+With CS2 closed and up to date, use an unused drive letter. This opt-in integration test needs network access and a local CS2 installation.
+
+```powershell
+dotnet run --project tests -- cs2 S:
+```
+
+The test finds `appmanifest_730.acf` via Steam's library list. You can also supply its path after the drive letter. It checks the installed content depot against the live public manifest, mounts that depot anonymously, and opens both sets of files read-only. A different manifest, an update during the run, a missing file, or any mismatch fails the test. It never launches CS2.
+
+Each archive gets six checks at identical offsets on both drives. Three 4 KiB reads sample the header, a chunk interior and the boundary between two actual SteamPipe chunks. The test also maps 64 KiB, requests 4 KiB with only 137 bytes remaining and reads exactly at EOF.
+
+On 17 December 2026, build `27459479`, content depot `2347770`, manifest `2937179926468589707` matched the local installation. **All 24 checks passed** across `game/csgo/pak01_000.vpk`, `game/csgo/pak01_dir.vpk`, `game/csgo/maps/de_dust2.vpk` and `game/core/pak01_000.vpk`.
+
+| One run | Installed CS2 | SteamFS |
+| --- | ---: | ---: |
+| Four file opens | 35.419 ms | 560.595 ms |
+| 24 checks, excluding opens | 5.288 ms | 1,575.058 ms |
+| Dust II 4 KiB across a chunk boundary | 0.160 ms | 81.088 ms |
+| Bytes compared | 311,844 | 311,844 |
+
+WinFsp served 1,089,265 bytes in 32 requests. SteamFS fetched 37 chunks totaling 21,750,752 compressed payload bytes. Windows can issue more reads than the test requests, and a tiny read can require an entire chunk. Timings include normal OS caching, with the local read first and no cache flushing. These samples measure correctness and latency for specific ranges, not whole-file equality or gameplay performance.
+
 ## Local tests
 
 ```powershell

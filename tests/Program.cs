@@ -4,6 +4,17 @@ using SteamFS;
 using SteamKit2;
 using static SteamKit2.DepotManifest;
 
+if (args is ["cs2", ..])
+{
+    try { await Cs2Comparison.RunAsync(args); }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"FAIL {ex.Message}");
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 static void Assert(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
