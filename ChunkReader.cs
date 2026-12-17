@@ -10,8 +10,11 @@ internal sealed class DepotFile
     public ulong Size { get; }
     public IReadOnlyList<ChunkData> Chunks { get; }
 
-    public DepotFile(FileData data)
+    public DownloadChunk? Download { get; }
+
+    public DepotFile(FileData data, DownloadChunk? download = null)
     {
+        Download = download;
         Size = data.TotalSize;
         data.Chunks.Sort((a, b) => a.Offset.CompareTo(b.Offset));
         ulong next = 0;
@@ -43,7 +46,7 @@ internal sealed class DepotFile
     }
 }
 
-internal sealed class ChunkReader(Func<ChunkData, byte[], Task<int>> download, int parallelism = 2)
+internal sealed class ChunkReader(DownloadChunk? download = null, int parallelism = 2)
 {
     private readonly SemaphoreSlim slots = new(parallelism, parallelism);
     private readonly ConcurrentStack<byte[]> buffers = new();
@@ -75,7 +78,8 @@ internal sealed class ChunkReader(Func<ChunkData, byte[], Task<int>> download, i
             lock (active)
             {
                 if (!active.TryGetValue(chunk, out transfer!))
-                    active.Add(chunk, transfer = new Transfer(() => LoadAsync(chunk)));
+                    active.Add(chunk, transfer = new Transfer(() => LoadAsync(chunk,
+                        file.Download ?? download ?? throw new InvalidOperationException("Missing depot source."))));
                 transfer.Users++;
             }
 
@@ -103,7 +107,7 @@ internal sealed class ChunkReader(Func<ChunkData, byte[], Task<int>> download, i
         return written;
     }
 
-    private async Task<byte[]> LoadAsync(ChunkData chunk)
+    private async Task<byte[]> LoadAsync(ChunkData chunk, DownloadChunk fetch)
     {
         await slots.WaitAsync().ConfigureAwait(false);
         int size = (int)chunk.UncompressedLength;
@@ -111,7 +115,7 @@ internal sealed class ChunkReader(Func<ChunkData, byte[], Task<int>> download, i
             scratch = new byte[Math.Max(size, 1024 * 1024)];
         try
         {
-            if (await download(chunk, scratch).ConfigureAwait(false) != size)
+            if (await fetch(chunk, scratch).ConfigureAwait(false) != size)
                 throw new InvalidDataException("Short or oversized chunk.");
             return scratch;
         }

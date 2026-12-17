@@ -102,6 +102,32 @@ await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(5));
 Assert(downloads == 3, "Duplicate in-flight download");
 Console.WriteLine("PASS coalescing and concurrency bound");
 
+var game = new Game(12, "A: Study/Edition");
+Assert(game.Folder == "A_ Study_Edition [12]", "Unsafe game folder");
+int loaded = 0;
+var library = VolumeTree.Library([game, game with { Id = 13 }], id =>
+{
+    loaded++;
+    Assert(id == 12, "Wrong app");
+    var earlier = new DepotManifest { CreationTime = DateTime.UtcNow, Files = [new FileData { FileName = "same" }] };
+    var later = new DepotManifest { CreationTime = DateTime.UtcNow, Files =
+        [new FileData { FileName = "SAME", TotalSize = 3, Chunks = [Chunk(0, 3)] }] };
+    return Task.FromResult<List<MountedDepot>>([new(earlier, Fill), new(later, Fill)]);
+});
+var folder = @"\" + game.Folder;
+Assert(library.Root.Children!.Count == 2 && library.Find(folder + @"\Files") != null, "Catalog");
+Assert(library.Find(folder + @"\Play via Steam.url")!.Shortcut!.SequenceEqual(game.Shortcut), "Launch link");
+Assert(loaded == 0, "Opening catalog loaded manifests");
+Assert(library.Find(folder + @"\files\same")!.Info.FileSize == 3, "Depot precedence");
+Assert(library.Find(folder + @"\Files\SAME") != null && loaded == 1, "Duplicate game load");
+var config = new KeyValue("config");
+var spec = new KeyValue("123");
+spec.Children.Add(config);
+Assert(Game.IsWindowsBaseDepot(spec), "Common depot missing");
+config.Children.Add(new KeyValue("oslist", "linux,macos"));
+Assert(!Game.IsWindowsBaseDepot(spec), "Non-Windows depot selected");
+Console.WriteLine("PASS library names, lazy resolution, launch links, Windows filtering and depot order");
+
 if (args is [string drive] && drive.Length == 2 && char.IsAsciiLetter(drive[0]) && drive[1] == ':')
     TestDrive(drive.ToUpperInvariant());
 else if (args.Length != 0)
@@ -117,12 +143,27 @@ static void TestDrive(string drive)
     uint size = checked((uint)RandomAccess.GetLength(handle));
     var exe = new FileData { FileName = @"bin\cmd.exe", TotalSize = size, Chunks = [Chunk(0, size)] };
     var manifest = new DepotManifest { Files = [exe, new FileData { FileName = "empty" }], CreationTime = DateTime.UtcNow };
-    var reader = new ChunkReader((c, buffer) =>
+    var reader = new ChunkReader();
+    var depot = new MountedDepot(manifest, (c, buffer) =>
         Task.FromResult(RandomAccess.Read(handle, buffer.AsSpan(0, (int)c.UncompressedLength), (long)c.Offset)));
-    using var host = new FileSystemHost(new DepotVolume(manifest, reader));
+    var game = new Game(123, "Test");
+    int calls = 0;
+    var tree = VolumeTree.Library([game], _ =>
+    {
+        calls++;
+        return Task.FromResult<List<MountedDepot>>([depot]);
+    });
+    using var host = new FileSystemHost(new DepotVolume(tree, reader));
     Assert(host.Mount(drive, null, true, 0) >= 0, "Mount failed");
     try
     {
+        string title = Path.Combine(root, game.Folder);
+        Assert(Directory.GetDirectories(root).Single() == title, "Missing game");
+        Assert(File.ReadAllText(Path.Combine(title, "Play via Steam.url")) ==
+            "[InternetShortcut]\r\nURL=steam://rungameid/123\r\n", "Incorrect Steam URL");
+        Assert(calls == 0, "Catalog access loaded game files");
+        root = title + @"\Files\";
+        Assert(Directory.GetFileSystemEntries(root).Length == 2 && calls == 1, "Lazy directory load");
         string path = root + @"BIN\CMD.EXE";
         Assert(Directory.GetFiles(root + "bin", "*.exe").Length == 1, "Directory lookup");
         Assert(File.ReadAllBytes(root + "empty").Length == 0, "Empty file");

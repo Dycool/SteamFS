@@ -8,16 +8,23 @@ using SteamKit2;
 Console.WriteLine("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos");
 Console.WriteLine("https://github.com/winfsp/winfsp");
 
-bool qr = args.Length == 5 && args[4] == "--qr";
-if ((args.Length != 4 && !qr) || args[0] is not ("mount" or "check")
-    || !uint.TryParse(args[1], out uint appId) || !uint.TryParse(args[2], out uint depotId)
-    || args[3].Length != 2 || !char.IsAsciiLetter(args[3][0]) || args[3][1] != ':')
+bool qr = args.LastOrDefault() == "--qr";
+if (qr) args = args[..^1];
+bool library = args is ["library", _];
+bool gameMode = args is ["game" or "check-game", _, _];
+uint appId = 0, depotId = 0;
+if (!(library || (gameMode && uint.TryParse(args[1], out appId))
+    || (args is ["mount" or "check", _, _, _] && uint.TryParse(args[1], out appId)
+        && uint.TryParse(args[2], out depotId)))
+    || args[^1].Length != 2 || !char.IsAsciiLetter(args[^1][0]) || args[^1][1] != ':')
 {
-    Console.Error.WriteLine("Usage: SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]");
+    Console.Error.WriteLine("Usage: SteamFS library <drive:>");
+    Console.Error.WriteLine("       SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]");
+    Console.Error.WriteLine("       SteamFS <game|check-game> <app-id> <drive:> [--qr]");
     return 2;
 }
 
-var drive = args[3].ToUpperInvariant();
+var drive = args[^1].ToUpperInvariant();
 var root = drive + @"\";
 if (Directory.GetLogicalDrives().Contains(root, StringComparer.OrdinalIgnoreCase))
 {
@@ -27,10 +34,30 @@ if (Directory.GetLogicalDrives().Contains(root, StringComparer.OrdinalIgnoreCase
 
 try
 {
-    using var depot = new SteamDepot(appId, depotId);
-    var manifest = await depot.ConnectAsync(qr);
-    var reader = new ChunkReader(depot.DownloadAsync);
-    using var host = new FileSystemHost(new DepotVolume(manifest, reader));
+    using var session = new SteamSession();
+    await session.ConnectAsync(library || qr);
+    var reader = new ChunkReader();
+    VolumeTree tree;
+    List<MountedDepot> depots = [];
+    string checkRoot = root;
+    if (library)
+    {
+        var games = await session.GamesAsync();
+        Console.WriteLine($"{games.Length} games reported by Steam.");
+        tree = VolumeTree.Library(games, session.OpenGameAsync);
+    }
+    else if (gameMode)
+    {
+        var game = new Game(appId, "App");
+        tree = VolumeTree.Library([game], async id => depots = await session.OpenGameAsync(id));
+        checkRoot = Path.Combine(root, game.Folder, "Files");
+    }
+    else
+    {
+        depots.Add(await session.OpenAsync(appId, depotId));
+        tree = VolumeTree.FromDepots(@"\", depots);
+    }
+    using var host = new FileSystemHost(new DepotVolume(tree, reader));
     using var stop = new ManualResetEventSlim();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Set(); };
     int status = host.Mount(drive, null, true, 0);
@@ -38,8 +65,12 @@ try
     try
     {
         Console.WriteLine($"Mounted read-only at {drive}");
-        if (args[0] == "check")
-            await CheckMountAsync(root, manifest, depot, reader);
+        if (args[0] is "check" or "check-game")
+        {
+            Console.WriteLine($"Root entries: {Directory.EnumerateFileSystemEntries(checkRoot).Count()}");
+            Console.WriteLine(reader.Statistics);
+            await CheckMountAsync(checkRoot, depots, reader);
+        }
         else
         {
             Console.WriteLine("Press Ctrl+C to unmount.");
@@ -61,12 +92,13 @@ catch (Exception error)
     return 1;
 }
 
-static async Task CheckMountAsync(string root, DepotManifest manifest, SteamDepot depot, ChunkReader reader)
+static async Task CheckMountAsync(string root, List<MountedDepot> depots, ChunkReader reader)
 {
-    Console.WriteLine($"Root entries: {Directory.EnumerateFileSystemEntries(root).Count()}");
-    Console.WriteLine(reader.Statistics);
-    var files = manifest.Files!.Where(f => f.TotalSize > 0 && !f.Flags.HasFlag(EDepotFileFlag.Directory)).ToList();
-    var big = files.MaxBy(f => f.TotalSize) ?? throw new IOException("No files to check.");
+    var merged = depots.SelectMany(d => d.Manifest.Files!.Select(f => (File: f, Depot: d)))
+        .GroupBy(pair => pair.File.FileName, StringComparer.OrdinalIgnoreCase).Select(group => group.Last())
+        .Where(pair => pair.File.TotalSize > 0 && !pair.File.Flags.HasFlag(EDepotFileFlag.Directory)).ToList();
+    if (merged.Count == 0) throw new IOException("No files to check.");
+    var (big, depot) = merged.MaxBy(pair => pair.File.TotalSize);
     string path = Path.Combine(root, big.FileName);
     var clock = Stopwatch.StartNew();
     using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.RandomAccess);
@@ -87,7 +119,7 @@ static async Task CheckMountAsync(string root, DepotManifest manifest, SteamDepo
     var expected = new byte[chunk.UncompressedLength];
     try
     {
-        await depot.DownloadAsync(chunk, expected);
+        await depot.Download(chunk, expected);
         if (!sample.AsSpan().SequenceEqual(expected.AsSpan(start, length)))
             throw new InvalidDataException("Range mismatch.");
     }
@@ -101,7 +133,7 @@ static async Task CheckMountAsync(string root, DepotManifest manifest, SteamDepo
     Console.WriteLine("Random and memory-mapped reads match the CDN.");
     Console.WriteLine(reader.Statistics);
 
-    var small = files.Where(f => f.TotalSize <= 1024 * 1024 && f.FileHash.Length == 20).MinBy(f => f.TotalSize);
+    var small = merged.Select(p => p.File).Where(f => f.TotalSize <= 1024 * 1024 && f.FileHash.Length == 20).MinBy(f => f.TotalSize);
     if (small != null)
     {
         using var input = File.OpenRead(Path.Combine(root, small.FileName));

@@ -1,18 +1,39 @@
 # SteamFS
 
-SteamFS mounts one authorized Steam depot as a read-only Windows drive. Browse the manifest, seek into large files, and read their contents on demand. The current proof of concept has no application-level cache of game assets and performs no speculative downloads.
+SteamFS presents your Steam library as a read-only Windows drive. Your PC reads authorized game data directly from Steam's content servers on demand. SteamFS runs locally, hosts no files, has no intermediary server and maintains no asset cache.
 
-**Status** • Live random reads and memory mapping have passed on Team Fortress 2 dedicated server depots. Windows has executed a local test program through the same filesystem. Launching a complete game from Steam is still unverified.
+**Status** — Live random reads and memory mapping passed on the merged Team Fortress 2 dedicated server depots. Windows executed a local test program through a synthetic library. Personal library sign-in, Steam shortcut activation and full game launch remain unverified.
 
 ## Try it
 
 Use Windows x64, the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), and [WinFsp](https://winfsp.dev/rel/) (tested with 2.2). The build uses the installed `winfsp-msil.dll`. For a custom installation, set the `WinFspPath` environment variable to its containing directory.
 
-From the repository root, pick a free drive letter and run the anonymous check against [TF2 dedicated server assets](https://steamdb.info/app/232250/depots/).
+### Mount your library
+
+From the repository root, pick a free drive letter and run
+
+```powershell
+dotnet run -- library S:
+```
+
+In a private terminal, scan the QR code with Steam Guard in the Steam mobile app and review the sign-in request. Open the drive in Explorer. Each game reported by Steam has a folder named `Title [AppID]`. SteamFS requests played free games and family licenses too. Visibility and depot access depend on Steam's response.
+
+| Inside each game | What happens |
+| --- | --- |
+| `Files` | Browse the merged Windows depots. For a compatible game, try opening its executable here to run from the virtual drive. |
+| `Play via Steam.url` | Sends the app ID to the installed Steam client. Steam can prompt for a normal installation, since SteamFS does not register virtual installations. Cancel that prompt to avoid a download. |
+
+Listing titles and reading shortcuts do not load depot manifests. The first request inside a game's `Files` folder resolves its depots. Windows or other programs can trigger those requests too. The drive reports the combined allocation of resolved content. Metadata for opened titles stays in memory until unmount. If one title fails, its shortcut and other games remain available. Remount to retry.
+
+Automatic selection covers directly listed, public-branch Windows x64 and platform-neutral base depots, with English or neutral language. Later depots override earlier files per [Steam's mount order](https://partner.steamgames.com/doc/store/application/depots). Shared depots from other apps, DLC, 32-bit-only depots, low-violence variants and other languages are outside automatic selection. Some games will have missing files.
+
+### Test without a personal account
+
+Run the anonymous check against [TF2 dedicated server assets](https://steamdb.info/app/232250/depots/).
 
 ```powershell
 dotnet build
-dotnet run --no-build -- check 232250 232250 S:
+dotnet run --no-build -- check-game 232250 S:
 ```
 
 The check mounts the drive, enumerates its root, samples the largest file, compares against a separate CDN request and a memory-mapped view, hashes a small file if available, then unmounts. It never starts a program from the depot.
@@ -20,16 +41,18 @@ The check mounts the drive, enumerates its root, samples the largest file, compa
 To keep the drive mounted for Explorer or other applications, run
 
 ```powershell
-dotnet run --no-build -- mount 232250 232250 S:
+dotnet run --no-build -- game 232250 S:
 ```
 
 Close open files and press **Ctrl+C** in that terminal to unmount. An occupied letter is rejected. SteamFS leaves existing Steam libraries and installation records alone.
 
 ```text
+SteamFS library <drive:>
+SteamFS <game|check-game> <app-id> <drive:> [--qr]
 SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]
 ```
 
-- Anonymous access is the default. Another test pair is `1007 1004` for the [Windows Steamworks redistributables](https://steamdb.info/app/1007/depots/).
+- `game` and `check-game` show a single app using the library layout. `mount` and `check` put a single depot at the drive root. These commands default to anonymous access. Another test pair is `1007 1004` for the [Windows Steamworks redistributables](https://steamdb.info/app/1007/depots/).
 - For a depot licensed to your own account, append `--qr` in a private, interactive terminal. Scan the challenge in Steam Guard and review the sign-in request. SteamFS asks for a nonpersistent session and saves no credentials or tokens. The QR flow has compiled but has not been tested with a personal account.
 - Only the current public branch of a directly listed depot is supported. A free store listing does not necessarily grant anonymous download access. Steam must issue a depot key and authorize the manifest. Use only content you have permission to access. Review the [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/), including third-party software and automation restrictions, and any game-specific terms. This project has no Valve endorsement.
 
@@ -46,7 +69,7 @@ That buffer bound covers only SteamFS's mount reader. The manifest, file tree, r
 
 ## Measured results
 
-A Windows run on 17 December 2026 used TF2 server assets manifest `8560074840587075780`. These are single-run observations.
+A Windows run on 17 December 2026 used `check 232250 232250 S:` with TF2 server assets manifest `8560074840587075780`. These are single-run observations.
 
 | Operation | Observed result |
 | --- | ---: |
@@ -62,6 +85,8 @@ A Windows run on 17 December 2026 used TF2 server assets manifest `8560074840587
 
 Payload counts use manifest compressed lengths and exclude metadata, protocol overhead and failed requests. The directory check does not measure OS-wide disk activity. Results vary with network conditions and background readers. In a separate TF2 Windows binaries test (`232250 232255`), a DLL sample and hash check triggered 71 filesystem reads and 18,628,704 compressed bytes. Applications that scan or preload assets can demand entire files. Repeated small reads may be slow or consume more bandwidth than an installation.
 
+The separate `check-game 232250 S:` test resolved both the common assets (232250) and Windows binaries (232255). It listed seven entries under `Files` before any chunk downloads and passed the range, mapping and hash checks.
+
 ## Local tests
 
 ```powershell
@@ -73,7 +98,7 @@ The first command exercises synthetic chunk maps, EOF, an 8 GiB seek, error clea
 
 ## Scope and next steps
 
-The next milestone is a small authorized game with all required Windows depots merged in load order, a separate writable overlay for changed files, and a repeatable launch test. The current mount cannot persist changes. There is no library discovery, Steam client registration, automatic update handling, SSD or offline mode. DRM, anti-cheat, DirectStorage, achievements, multiplayer and games with mandatory installation steps remain unverified. No executable patching or process injection is used.
+The next milestone is a small authorized game with a separate writable overlay for changed files and a repeatable launch test. The current mount cannot persist changes. There is no Steam client registration, automatic update handling, SSD or offline mode. DRM, anti-cheat, DirectStorage, achievements, multiplayer and games with mandatory installation steps remain unverified. No executable patching or process injection is used.
 
 ### Related work
 

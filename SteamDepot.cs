@@ -1,67 +1,27 @@
 using System.Net;
 using System.Security.Cryptography;
-using QRCoder;
 using SteamKit2;
-using SteamKit2.Authentication;
 using SteamKit2.CDN;
 
 namespace SteamFS;
 
-// One session, one pinned public-branch manifest, one reusable CDN client.
-internal sealed class SteamDepot(uint appId, uint depotId) : IDisposable
+internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint depotId) : IDisposable
 {
-    private readonly SteamClient steam = new();
-    private readonly CancellationTokenSource stop = new();
-    private Client? cdn;
     private Server[] servers = [];
     private byte[] key = [];
     private int preferred;
     private long downloads, compressedBytes;
 
-    public async Task<DepotManifest> ConnectAsync(bool qr)
+    public async Task<DepotManifest> LoadAsync(ulong gid)
     {
-        if (qr && Console.IsOutputRedirected)
-            throw new InvalidOperationException("QR login requires an interactive terminal.");
-        Console.WriteLine(qr ? "Connecting to Steam..." : "Connecting to Steam anonymously...");
-        steam.Connect();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(qr ? 180 : 45));
-        while (true)
-        {
-            switch (await steam.WaitForCallbackAsync(timeout.Token))
-            {
-                case SteamClient.ConnectedCallback:
-                    if (qr) await SignInAsync(timeout.Token);
-                    else steam.GetHandler<SteamUser>()!.LogOnAnonymous();
-                    continue;
-                case SteamClient.DisconnectedCallback:
-                    throw new IOException("Steam disconnected before login.");
-                case SteamUser.LoggedOnCallback login:
-                    if (login.Result != EResult.OK)
-                        throw new IOException($"Steam login failed ({login.Result}).");
-                    break;
-                default:
-                    continue;
-            }
-            break;
-        }
-
-        _ = DrainCallbacksAsync(stop.Token);
-        Console.WriteLine($"Resolving app {appId}, depot {depotId}...");
+        if (gid == 0) throw new IOException("No public manifest for this app/depot pair.");
         var apps = steam.GetHandler<SteamApps>()!;
-        var tokens = await apps.PICSGetAccessTokens(appId, null);
-        tokens.AppTokens.TryGetValue(appId, out var token);
-        var product = await apps.PICSGetProductInfo(new SteamApps.PICSRequest(appId, token), null);
-        var info = product.Results?.SelectMany(r => r.Apps).FirstOrDefault(p => p.Key == appId).Value;
-        var gid = info?.KeyValues["depots"][depotId.ToString()]["manifests"]["public"]["gid"].AsUnsignedLong();
-        if (gid is null or 0)
-            throw new IOException("No public manifest for this app/depot pair.");
-
         var access = await apps.GetDepotDecryptionKey(depotId, appId);
         if (access.Result != EResult.OK)
             throw new UnauthorizedAccessException($"Steam denied the depot key ({access.Result}).");
         key = access.DepotKey;
         var content = steam.GetHandler<SteamContent>()!;
-        var code = await content.GetManifestRequestCode(depotId, appId, gid.Value);
+        var code = await content.GetManifestRequestCode(depotId, appId, gid);
         if (code == 0)
             throw new UnauthorizedAccessException("Steam did not authorize the manifest.");
 
@@ -73,55 +33,18 @@ internal sealed class SteamDepot(uint appId, uint depotId) : IDisposable
         if (servers.Length == 0)
             throw new IOException("Steam returned no eligible HTTPS content servers.");
 
-        cdn = new Client(steam);
         var manifest = await RequestAsync((s, auth) =>
-            cdn.DownloadManifestAsync(depotId, gid.Value, code, s, key, cdnAuthToken: auth));
+            cdn.DownloadManifestAsync(depotId, gid, code, s, key, cdnAuthToken: auth));
         if (manifest.DepotID != depotId || manifest.ManifestGID != gid || manifest.FilenamesEncrypted)
             throw new InvalidDataException("Unexpected or encrypted manifest.");
         Console.WriteLine($"Manifest {gid}, {manifest.Files?.Count} entries, {manifest.TotalUncompressedSize:N0} logical bytes.");
         return manifest;
     }
 
-    private async Task SignInAsync(CancellationToken cancellation)
-    {
-        var session = await steam.Authentication.BeginAuthSessionViaQRAsync(new AuthSessionDetails
-        {
-            DeviceFriendlyName = "SteamFS", IsPersistentSession = false
-        });
-        void Draw()
-        {
-            Console.WriteLine("Scan with Steam Guard in the Steam mobile app. Keep this QR code private.");
-            using var generator = new QRCodeGenerator();
-            using var data = generator.CreateQrCode(session.ChallengeURL, QRCodeGenerator.ECCLevel.L);
-            using var code = new AsciiQRCode(data);
-            Console.WriteLine(code.GetGraphic(1, "  ", "██"));
-        }
-        Console.OutputEncoding = System.Text.Encoding.UTF8;
-        session.ChallengeURLChanged = Draw;
-        Draw();
-        var auth = await session.PollingWaitForResultAsync(cancellation);
-        steam.GetHandler<SteamUser>()!.LogOn(new SteamUser.LogOnDetails
-        {
-            Username = auth.AccountName, AccessToken = auth.RefreshToken,
-            LoginID = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue)
-        });
-    }
-
-    private async Task DrainCallbacksAsync(CancellationToken cancellation)
-    {
-        try
-        {
-            while (await steam.WaitForCallbackAsync(cancellation) is not SteamClient.DisconnectedCallback) { }
-            if (!cancellation.IsCancellationRequested)
-                Console.Error.WriteLine("Steam session disconnected. Remount if authorization fails.");
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-    }
-
     public async Task<int> DownloadAsync(DepotManifest.ChunkData chunk, byte[] destination)
     {
         var count = await RequestAsync((s, auth) =>
-            cdn!.DownloadDepotChunkAsync(depotId, chunk, s, destination, key, cdnAuthToken: auth));
+            cdn.DownloadDepotChunkAsync(depotId, chunk, s, destination, key, cdnAuthToken: auth));
         Interlocked.Increment(ref downloads);
         Interlocked.Add(ref compressedBytes, chunk.CompressedLength);
         return count;
@@ -185,12 +108,8 @@ internal sealed class SteamDepot(uint appId, uint depotId) : IDisposable
 
     public void Dispose()
     {
-        stop.Cancel();
-        steam.Disconnect();
-        cdn?.Dispose();
         CryptographicOperations.ZeroMemory(key);
-        stop.Dispose();
         tokenLock.Dispose();
-        Console.WriteLine($"CDN: {downloads} chunks, {compressedBytes:N0} compressed payload bytes (successful requests).");
+        Console.WriteLine($"Depot {depotId}: {downloads} chunks, {compressedBytes:N0} compressed payload bytes (successful requests).");
     }
 }

@@ -1,0 +1,147 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using QRCoder;
+using SteamKit2;
+using SteamKit2.Authentication;
+using SteamKit2.CDN;
+using SteamKit2.Internal;
+
+namespace SteamFS;
+
+internal sealed class SteamSession : IDisposable
+{
+    private readonly SteamClient steam = new();
+    private readonly CancellationTokenSource stop = new();
+    private readonly ConcurrentBag<SteamDepot> opened = new();
+    private Client cdn = null!;
+
+    public async Task ConnectAsync(bool qr)
+    {
+        if (qr && Console.IsOutputRedirected)
+            throw new InvalidOperationException("QR login requires an interactive terminal.");
+        Console.WriteLine(qr ? "Connecting to Steam..." : "Connecting to Steam anonymously...");
+        steam.Connect();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(qr ? 180 : 45));
+        while (true)
+        {
+            switch (await steam.WaitForCallbackAsync(timeout.Token))
+            {
+                case SteamClient.ConnectedCallback:
+                    if (qr) await SignInAsync(timeout.Token);
+                    else steam.GetHandler<SteamUser>()!.LogOnAnonymous();
+                    continue;
+                case SteamClient.DisconnectedCallback:
+                    throw new IOException("Steam disconnected before login.");
+                case SteamUser.LoggedOnCallback login:
+                    if (login.Result != EResult.OK)
+                        throw new IOException($"Steam login failed ({login.Result}).");
+                    break;
+                default:
+                    continue;
+            }
+            break;
+        }
+
+        _ = DrainCallbacksAsync(stop.Token);
+        cdn = new Client(steam);
+    }
+
+    private async Task SignInAsync(CancellationToken cancellation)
+    {
+        var session = await steam.Authentication.BeginAuthSessionViaQRAsync(new AuthSessionDetails
+        {
+            DeviceFriendlyName = "SteamFS", IsPersistentSession = false
+        });
+        void Draw()
+        {
+            Console.WriteLine("Scan with Steam Guard in the Steam mobile app. Keep this QR code private.");
+            using var generator = new QRCodeGenerator();
+            using var data = generator.CreateQrCode(session.ChallengeURL, QRCodeGenerator.ECCLevel.L);
+            using var code = new AsciiQRCode(data);
+            Console.WriteLine(code.GetGraphic(1, "  ", "██"));
+        }
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
+        session.ChallengeURLChanged = Draw;
+        Draw();
+        var auth = await session.PollingWaitForResultAsync(cancellation);
+        steam.GetHandler<SteamUser>()!.LogOn(new SteamUser.LogOnDetails
+        {
+            Username = auth.AccountName, AccessToken = auth.RefreshToken,
+            LoginID = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue)
+        });
+    }
+
+    private async Task DrainCallbacksAsync(CancellationToken cancellation)
+    {
+        try
+        {
+            while (await steam.WaitForCallbackAsync(cancellation) is not SteamClient.DisconnectedCallback) { }
+            if (!cancellation.IsCancellationRequested)
+                Console.Error.WriteLine("Steam session disconnected. Remount if authorization fails.");
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    }
+
+    public async Task<Game[]> GamesAsync()
+    {
+        var player = steam.GetHandler<SteamUnifiedMessages>()!.CreateService<Player>();
+        var result = await player.GetOwnedGames(new CPlayer_GetOwnedGames_Request
+        {
+            steamid = steam.SteamID!.ConvertToUInt64(), include_appinfo = true,
+            include_played_free_games = true, include_free_sub = true,
+            include_family_licenses = true, skip_unvetted_apps = false
+        });
+        if (result.Result != EResult.OK)
+            throw new IOException($"Steam library request failed ({result.Result}).");
+        return result.Body.games.Where(g => g.appid > 0).DistinctBy(g => g.appid)
+            .Select(g => new Game((uint)g.appid, g.name ?? "")).ToArray();
+    }
+
+    private async Task<KeyValue> DepotsAsync(uint appId)
+    {
+        var apps = steam.GetHandler<SteamApps>()!;
+        var tokens = await apps.PICSGetAccessTokens(appId, null);
+        tokens.AppTokens.TryGetValue(appId, out var token);
+        var product = await apps.PICSGetProductInfo(new SteamApps.PICSRequest(appId, token), null);
+        var info = product.Results?.SelectMany(r => r.Apps).FirstOrDefault(p => p.Key == appId).Value;
+        return info?.KeyValues["depots"] ?? throw new IOException($"No depot metadata for app {appId}.");
+    }
+
+    public async Task<MountedDepot> OpenAsync(uint appId, uint depotId)
+    {
+        var depots = await DepotsAsync(appId);
+        return await OpenAsync(appId, depotId, depots[depotId.ToString()]["manifests"]["public"]["gid"].AsUnsignedLong());
+    }
+
+    private async Task<MountedDepot> OpenAsync(uint appId, uint depotId, ulong gid)
+    {
+        Console.WriteLine($"Resolving app {appId}, depot {depotId}...");
+        var depot = new SteamDepot(steam, cdn, appId, depotId);
+        opened.Add(depot);
+        return new MountedDepot(await depot.LoadAsync(gid), depot.DownloadAsync);
+    }
+
+    public async Task<List<MountedDepot>> OpenGameAsync(uint appId)
+    {
+        var depots = await DepotsAsync(appId);
+        var selected = new List<MountedDepot>();
+        foreach (var item in depots.Children)
+        {
+            if (!uint.TryParse(item.Name, out uint id) || !Game.IsWindowsBaseDepot(item)) continue;
+            ulong gid = item["manifests"]["public"]["gid"].AsUnsignedLong();
+            if (gid == 0) continue;
+            selected.Add(await OpenAsync(appId, id, gid));
+        }
+        if (selected.Count == 0) throw new IOException($"No supported Windows base depots for {appId}.");
+        return selected;
+    }
+
+    public void Dispose()
+    {
+        stop.Cancel();
+        steam.Disconnect();
+        cdn?.Dispose();
+        foreach (var depot in opened) depot.Dispose();
+        stop.Dispose();
+    }
+}
