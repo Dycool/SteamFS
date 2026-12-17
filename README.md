@@ -1,1 +1,82 @@
 # SteamFS
+
+SteamFS mounts one authorized Steam depot as a read-only Windows drive. Browse the manifest, seek into large files, and read their contents on demand. The current proof of concept has no application-level cache of game assets and performs no speculative downloads.
+
+**Status** • Live random reads and memory mapping have passed on Team Fortress 2 dedicated server depots. Windows has executed a local test program through the same filesystem. Launching a complete game from Steam is still unverified.
+
+## Try it
+
+Use Windows x64, the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), and [WinFsp](https://winfsp.dev/rel/) (tested with 2.2). The build uses the installed `winfsp-msil.dll`. For a custom installation, set the `WinFspPath` environment variable to its containing directory.
+
+From the repository root, pick a free drive letter and run the anonymous check against [TF2 dedicated server assets](https://steamdb.info/app/232250/depots/).
+
+```powershell
+dotnet build
+dotnet run --no-build -- check 232250 232250 S:
+```
+
+The check mounts the drive, enumerates its root, samples the largest file, compares against a separate CDN request and a memory-mapped view, hashes a small file if available, then unmounts. It never starts a program from the depot.
+
+To keep the drive mounted for Explorer or other applications, run
+
+```powershell
+dotnet run --no-build -- mount 232250 232250 S:
+```
+
+Close open files and press **Ctrl+C** in that terminal to unmount. An occupied letter is rejected. SteamFS leaves existing Steam libraries and installation records alone.
+
+```text
+SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]
+```
+
+- Anonymous access is the default. Another test pair is `1007 1004` for the [Windows Steamworks redistributables](https://steamdb.info/app/1007/depots/).
+- For a depot licensed to your own account, append `--qr` in a private, interactive terminal. Scan the challenge in Steam Guard and review the sign-in request. SteamFS asks for a nonpersistent session and saves no credentials or tokens. The QR flow has compiled but has not been tested with a personal account.
+- Only the current public branch of a directly listed depot is supported. A free store listing does not necessarily grant anonymous download access. Steam must issue a depot key and authorize the manifest. Use only content you have permission to access. Review the [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/), including third-party software and automation restrictions, and any game-specific terms. This project has no Valve endorsement.
+
+## What a 4 KiB read costs
+
+[SteamPipe](https://partner.steamgames.com/doc/sdk/uploading) divides file content into independently compressed and encrypted chunks, commonly around 1 MiB. A read inside one chunk requires that chunk. A read straddling a boundary requires both. CDN traffic depends on compression and the requests Windows actually sends to WinFsp.
+
+1. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client, filters eligible servers, and tries up to three times on transient errors. Remount to refresh the manifest or recover a lost session.
+2. `DepotVolume` builds a case-insensitive directory tree with 64-bit sizes. Enumeration and metadata queries require no asset data. Links, conflicting paths and unsupported chunk layouts fail at mount time. Timestamps use the manifest creation time.
+3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. SteamKit2 processes each complete chunk, checking decompressed length and Adler-32. Reads stop at EOF.
+4. Two transfers can run concurrently. Each uses one reusable output buffer, normally 1 MiB, capped at 4 MiB. The last active reader clears the decoded bytes and drops the transfer. Later reads can download the chunk again. There is no last-chunk cache, read-ahead, or local asset store.
+
+That buffer bound covers only SteamFS's mount reader. The manifest, file tree, runtime, SteamKit's pooled buffers, decompression workspace and Windows file cache also use memory. The diagnostic check uses a separate reference chunk. [Windows caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching), paging, memory mapping and other processes can cause additional I/O. There is no guarantee of zero physical disk writes.
+
+## Measured results
+
+A Windows run on 17 December 2026 used TF2 server assets manifest `8560074840587075780`. These are single-run observations.
+
+| Operation | Observed result |
+| --- | ---: |
+| Mounted logical size | 14,295,649,453 bytes |
+| Root listing | 0 content reads |
+| Open `tf\maps\pl_embargo.bsp` (144,109,617 bytes) | 147 ms, 2 filesystem reads |
+| 4,096 bytes at offset 72,660,790 | 68 ms, matched direct CDN and mapped view |
+| Small file SHA-1 | Matched manifest |
+| Total returned by WinFsp during check | 196,679 bytes across 6 reads |
+| Successful chunk payloads including independent verification | 4,323,456 compressed bytes across 7 requests |
+| Peak process working set | 82.5 MiB |
+| Files left in initially empty working directory | 0 |
+
+Payload counts use manifest compressed lengths and exclude metadata, protocol overhead and failed requests. The directory check does not measure OS-wide disk activity. Results vary with network conditions and background readers. In a separate TF2 Windows binaries test (`232250 232255`), a DLL sample and hash check triggered 71 filesystem reads and 18,628,704 compressed bytes. Applications that scan or preload assets can demand entire files. Repeated small reads may be slow or consume more bandwidth than an installation.
+
+## Local tests
+
+```powershell
+dotnet run --project tests
+dotnet run --project tests -- S:
+```
+
+The first command exercises synthetic chunk maps, EOF, an 8 GiB seek, error cleanup, coalescing and the concurrency limit. The second also mounts a temporary test volume, checks write rejection and runs the local Windows `cmd.exe` through the drive with a fixed exit code. Neither test contacts Steam.
+
+## Scope and next steps
+
+The next milestone is a small authorized game with all required Windows depots merged in load order, a separate writable overlay for changed files, and a repeatable launch test. The current mount cannot persist changes. There is no library discovery, Steam client registration, automatic update handling, SSD or offline mode. DRM, anti-cheat, DirectStorage, achievements, multiplayer and games with mandatory installation steps remain unverified. No executable patching or process injection is used.
+
+### Related work
+
+- [SteamDepotFS](https://github.com/raidertool/SteamDepotFS) already implements a cross-platform read-only Steam filesystem with WinFsp support and bounded disk caching. [MtObject/steamfs](https://github.com/MtObject/steamfs) explores Rust and FUSE. SteamFS focuses on a direct Windows read path with no retained asset cache.
+- [SteamKit2](https://github.com/SteamRE/SteamKit) supplies login, product metadata and CDN decoding. [DepotDownloader](https://github.com/SteamRE/DepotDownloader) provides a reference for server selection and authorization. [ValvePython](https://github.com/ValvePython/steam/blob/master/steam/client/cdn.py) shows range selection, and [rclone mount](https://rclone.org/commands/rclone_mount/) documents cache trade-offs.
+- [QRCoder](https://github.com/codebude/QRCoder) renders the optional sign-in challenge. [WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp) supplies the Windows filesystem interface.

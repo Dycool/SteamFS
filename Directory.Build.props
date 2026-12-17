@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- .NET 8's SourceLink reader cannot parse SHA-256 Git repositories. -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <WinFspPath Condition="'$(WinFspPath)' == ''">$(MSBuildProgramFiles32)\WinFsp\bin</WinFspPath>
+  </PropertyGroup>
+</Project>
