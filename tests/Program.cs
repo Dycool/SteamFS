@@ -132,6 +132,24 @@ await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(5));
 Assert(downloads == 3, "Duplicate in-flight download");
 Console.WriteLine("PASS coalescing and concurrency bound");
 
+var buffers = new List<byte[]>();
+var window = ChunkReader.Streaming((chunk, data) =>
+{
+    buffers.Add(data);
+    data[0] = 9;
+    return Task.FromResult(data.Length);
+});
+for (int i = 0; i < 40; i++)
+{
+    await window.ReadAsync(large, (ulong)i * mib, 1, (_, _, _, _) => { });
+    Assert(window.Allocated <= 32 * mib, "Window overflow");
+}
+await window.ReadAsync(large, 39 * mib, 1, (a, _, _, _) => Assert(a[0] == 9, "Wrong cached byte"));
+Assert(buffers.Count == 40 && buffers[0][0] == 0, "Cache miss or uncleared eviction");
+window.Dispose();
+Assert(window.Allocated == 0 && buffers.All(b => b[0] == 0), "Data survived dispose");
+Console.WriteLine("PASS window bound, cache hit, eviction and unmount cleanup");
+
 var game = new Game(12, "A: Study/Edition");
 Assert(game.Folder == "A_ Study_Edition [12]", "Unsafe game folder");
 int loaded = 0;

@@ -74,7 +74,7 @@ try
     using var session = new SteamSession();
     var saved = library && !qr ? SessionStore.Current.Load() : null;
     await session.ConnectAsync(qr, saved);
-    var reader = new ChunkReader();
+    using var reader = ChunkReader.Streaming();
     VolumeTree tree;
     List<MountedDepot> depots = [];
     string checkRoot = root;

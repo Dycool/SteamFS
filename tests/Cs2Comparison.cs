@@ -40,10 +40,10 @@ internal static class Cs2Comparison
         if (depot.Manifest.ManifestGID != installed)
             throw new InvalidDataException("Installed and live manifest IDs differ. No byte comparison made.");
 
-        var reader = new ChunkReader();
+        using var reader = ChunkReader.Streaming();
         var tree = VolumeTree.FromDepots(@"\", [depot]);
         using var host = new FileSystemHost(new DepotVolume(tree, reader));
-        int status = host.Mount(drive, null, true, 0);
+        int status = host.Mount(drive, null, false, 0);
         if (status < 0) throw new IOException($"WinFsp mount failed (0x{status:X8}).");
         var samples = new List<(int Bytes, double Local, double Remote)>();
         try
@@ -52,6 +52,7 @@ internal static class Cs2Comparison
             {
                 var file = tree.Find(@"\" + path)?.File ?? throw new FileNotFoundException($"Missing in depot: {path}");
                 Compare(local, root, path, file, samples);
+                if (path.EndsWith("de_dust2.vpk")) StreamTest(local, root, path);
             }
             var after = ReadState(acf);
             if (after["buildid"].AsString() != build ||
@@ -65,6 +66,23 @@ internal static class Cs2Comparison
             host.Unmount();
             Console.WriteLine($"Unmounted. WinFsp: {reader.Statistics}.");
         }
+    }
+
+    private static void StreamTest(string local, string root, string path)
+    {
+        using var disk = Open(Path.Combine(local, path));
+        using var remote = Open(Path.Combine(root, path));
+        const int size = 64 * 1024 * 1024;
+        byte[] a = new byte[128 * 1024], b = new byte[a.Length];
+        disk.Position = remote.Position = 8 * 1024 * 1024;
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < size; i += a.Length)
+        {
+            disk.ReadExactly(a);
+            remote.ReadExactly(b);
+            if (!a.AsSpan().SequenceEqual(b)) throw new InvalidDataException($"Streaming mismatch at block {i}.");
+        }
+        Console.WriteLine($"PASS 64 MiB sequential comparison: {64 / clock.Elapsed.TotalSeconds:F2} MiB/s (logical, includes local comparison).");
     }
 
     private static string FindInstall()

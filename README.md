@@ -1,6 +1,6 @@
 # SteamFS
 
-SteamFS presents your Steam library as a read-only Windows drive. Your PC reads authorized game data directly from Steam's content servers on demand. SteamFS runs locally, hosts no files, has no intermediary server and maintains no asset cache.
+SteamFS presents your Steam library as a read-only Windows drive. Your PC reads authorized game data directly from Steam's content servers on demand. SteamFS runs locally, hosts no files, has no intermediary server and keeps only a temporary 32 MiB decoded chunk window.
 
 **Status** — Live random reads and memory mapping passed on the merged Team Fortress 2 dedicated server depots. Windows executed a local test program through a synthetic library. Personal library sign-in, Steam shortcut activation and full game launch remain unverified.
 
@@ -73,7 +73,7 @@ SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]
 1. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client, filters eligible servers, and tries up to three times on transient errors. Remount to refresh the manifest or recover a lost session.
 2. `DepotVolume` builds a case-insensitive directory tree with 64-bit sizes. Enumeration and metadata queries require no asset data. Links, conflicting paths and unsupported chunk layouts fail at mount time. Timestamps use the manifest creation time.
 3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. SteamKit2 processes each complete chunk, checking decompressed length and Adler-32. Reads stop at EOF.
-4. Two transfers can run concurrently. Each uses one reusable output buffer, normally 1 MiB, capped at 4 MiB. The last active reader clears the decoded bytes and drops the transfer. Later reads can download the chunk again. There is no last-chunk cache, read-ahead, or local asset store.
+4. Up to 16 parallel transfers share a 32 MiB decoded buffer budget including active downloads. Sequential reads can request up to 14 following chunks. Eviction and unmount clear the buffers. No game asset cache is written to disk.
 
 That buffer bound covers only SteamFS's mount reader. The manifest, file tree, runtime, SteamKit's pooled buffers, decompression workspace and Windows file cache also use memory. The diagnostic check uses a separate reference chunk. [Windows caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching), paging, memory mapping and other processes can cause additional I/O. There is no guarantee of zero physical disk writes.
 
@@ -135,7 +135,7 @@ The next milestone is a small authorized game with a separate writable overlay f
 
 ### Related work
 
-- [SteamDepotFS](https://github.com/raidertool/SteamDepotFS) already implements a cross-platform read-only Steam filesystem with WinFsp support and bounded disk caching. [MtObject/steamfs](https://github.com/MtObject/steamfs) explores Rust and FUSE. SteamFS focuses on a direct Windows read path with no retained asset cache.
+- [SteamDepotFS](https://github.com/raidertool/SteamDepotFS) already implements a cross-platform read-only Steam filesystem with WinFsp support and bounded disk caching. [MtObject/steamfs](https://github.com/MtObject/steamfs) explores Rust and FUSE. SteamFS focuses on a direct Windows read path with a bounded memory window.
 - [SteamKit2](https://github.com/SteamRE/SteamKit) supplies login, product metadata and CDN decoding. [DepotDownloader](https://github.com/SteamRE/DepotDownloader) provides a reference for server selection and authorization. [ValvePython](https://github.com/ValvePython/steam/blob/master/steam/client/cdn.py) shows range selection, and [rclone mount](https://rclone.org/commands/rclone_mount/) documents cache trade-offs.
 - [QRCoder](https://github.com/codebude/QRCoder) renders the optional sign-in challenge. [WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp) supplies the Windows filesystem interface.
 
