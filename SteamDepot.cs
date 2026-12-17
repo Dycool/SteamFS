@@ -10,6 +10,7 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
     private Server[] servers = [];
     private byte[] key = [];
     private int preferred;
+    private readonly int[] inFlight = new int[4];
     private long downloads, compressedBytes;
 
     public async Task<DepotManifest> LoadAsync(ulong gid)
@@ -43,22 +44,35 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
 
     public async Task<int> DownloadAsync(DepotManifest.ChunkData chunk, byte[] destination)
     {
-        var count = await RequestAsync((s, auth) =>
-            cdn.DownloadDepotChunkAsync(depotId, chunk, s, destination, key, cdnAuthToken: auth));
-        Interlocked.Increment(ref downloads);
-        Interlocked.Add(ref compressedBytes, chunk.CompressedLength);
-        return count;
+        // Keep solitary reads on a warm connection. Spread overlapping transfers
+        // over eligible Steam servers without requesting duplicate ranges.
+        int lane = 0;
+        lock (inFlight)
+        {
+            for (int i = 1; i < Math.Min(inFlight.Length, servers.Length); i++)
+                if (inFlight[i] < inFlight[lane]) lane = i;
+            inFlight[lane]++;
+        }
+        try
+        {
+            var count = await RequestAsync((s, auth) =>
+                cdn.DownloadDepotChunkAsync(depotId, chunk, s, destination, key, cdnAuthToken: auth), lane);
+            Interlocked.Increment(ref downloads);
+            Interlocked.Add(ref compressedBytes, chunk.CompressedLength);
+            return count;
+        }
+        finally { lock (inFlight) inFlight[lane]--; }
     }
 
     private readonly Dictionary<string, SteamContent.CDNAuthToken> tokens = new();
     private readonly SemaphoreSlim tokenLock = new(1);
 
-    private async Task<T> RequestAsync<T>(Func<Server, string?, Task<T>> fetch)
+    private async Task<T> RequestAsync<T>(Func<Server, string?, Task<T>> fetch, int lane = 0)
     {
         var start = Volatile.Read(ref preferred);
         for (int attempt = 0; ; attempt++)
         {
-            int index = (start + attempt) % servers.Length;
+            int index = (start + lane + attempt) % servers.Length;
             var server = servers[index];
             string host = server.Host!;
             string? auth = null;
@@ -89,7 +103,7 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
                     finally { tokenLock.Release(); }
                     result = await fetch(server, auth);
                 }
-                Volatile.Write(ref preferred, index);
+                if (lane == 0 && attempt != 0) Volatile.Write(ref preferred, index);
                 return result;
             }
             catch (Exception e) when (attempt < 2 && IsTransient(e))

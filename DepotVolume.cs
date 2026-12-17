@@ -8,11 +8,12 @@ using VolumeInfo = Fsp.Interop.VolumeInfo;
 
 namespace SteamFS;
 
-internal sealed class DepotVolume : FileSystemBase
+internal sealed partial class DepotVolume : FileSystemBase
 {
     private readonly VolumeTree tree;
     private readonly ChunkReader reader;
     private readonly byte[] security;
+    private readonly byte[] writableSecurity;
 
     public DepotVolume(VolumeTree tree, ChunkReader reader)
     {
@@ -23,6 +24,9 @@ internal sealed class DepotVolume : FileSystemBase
         var descriptor = new RawSecurityDescriptor($"O:{sid}G:SYD:P(A;;FRFX;;;{sid})(A;;FRFX;;;SY)");
         security = new byte[descriptor.BinaryLength];
         descriptor.GetBinaryForm(security, 0);
+        descriptor = new RawSecurityDescriptor($"O:{sid}G:SYD:P(A;;0x1301bf;;;{sid})(A;;FRFX;;;SY)");
+        writableSecurity = new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(writableSecurity, 0);
     }
 
     public override int ExceptionHandler(Exception error) =>
@@ -37,7 +41,7 @@ internal sealed class DepotVolume : FileSystemBase
         fs.CasePreservedNames = true;
         fs.UnicodeOnDisk = true;
         fs.PersistentAcls = true;
-        fs.FileInfoTimeout = 10000;
+        fs.FileInfoTimeout = tree.Writable ? 1000u : 10000u;
         fs.VolumeCreationTime = tree.Root.Info.CreationTime;
         fs.FileSystemName = "SteamFS";
         return STATUS_SUCCESS;
@@ -46,6 +50,12 @@ internal sealed class DepotVolume : FileSystemBase
     public override int GetVolumeInfo(out VolumeInfo info)
     {
         info = new VolumeInfo { TotalSize = Math.Max(tree.Size, 4096UL), FreeSize = 0 };
+        if (tree.Writable)
+        {
+            info.FreeSize = (ulong)new DriveInfo(Path.GetPathRoot(Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData))!).AvailableFreeSpace;
+            info.TotalSize += info.FreeSize;
+        }
         info.SetVolumeLabel("SteamFS");
         return STATUS_SUCCESS;
     }
@@ -55,13 +65,13 @@ internal sealed class DepotVolume : FileSystemBase
         var entry = tree.Find(name);
         attributes = entry?.Info.FileAttributes ?? 0;
         if (entry == null) return STATUS_OBJECT_NAME_NOT_FOUND;
-        if (descriptor != null) descriptor = security;
+        if (descriptor != null) descriptor = Writable(entry) ? writableSecurity : security;
         return STATUS_SUCCESS;
     }
 
     public override int GetSecurity(object node, object desc, ref byte[] descriptor)
     {
-        descriptor = security;
+        descriptor = Writable((Entry)node) ? writableSecurity : security;
         return STATUS_SUCCESS;
     }
 
@@ -75,7 +85,7 @@ internal sealed class DepotVolume : FileSystemBase
         if (entry == null) return STATUS_OBJECT_NAME_NOT_FOUND;
         const FileSystemRights writes = FileSystemRights.Write | FileSystemRights.Delete |
             FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
-        if ((access & (uint)writes) != 0) return STATUS_MEDIA_WRITE_PROTECTED;
+        if ((access & (uint)writes) != 0 && !Writable(entry)) return STATUS_MEDIA_WRITE_PROTECTED;
         node = entry;
         normalized = entry.Path;
         info = entry.Info;
@@ -99,10 +109,18 @@ internal sealed class DepotVolume : FileSystemBase
             Marshal.Copy(link, (int)offset, buffer, (int)bytes);
             return STATUS_SUCCESS;
         }
+        if (entry.Modified && entry.Children == null)
+        {
+            bytes = entry.Owner.ReadChanged(entry, reader, buffer, offset, length);
+            return bytes == 0 && length != 0 ? STATUS_END_OF_FILE : STATUS_SUCCESS;
+        }
         var file = entry.File;
         if (file == null) return STATUS_FILE_IS_A_DIRECTORY;
         if (length == 0) return STATUS_SUCCESS;
         if (offset >= file.Size) return STATUS_END_OF_FILE;
+        if (entry.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            && Interlocked.Exchange(ref entry.WarmStarted, 1) == 0)
+            reader.StartWarmup(entry);
         try
         {
             bytes = (uint)reader.ReadAsync(file, offset, checked((int)length),
@@ -122,7 +140,8 @@ internal sealed class DepotVolume : FileSystemBase
     {
         if (((Entry)node).Subtree is { } subtree)
             node = subtree.Value.GetAwaiter().GetResult().Root;
-        return base.ReadDirectory(node, desc, pattern, marker, buffer, length, out bytes);
+        lock (((Entry)node).Owner)
+            return base.ReadDirectory(node, desc, pattern, marker, buffer, length, out bytes);
     }
 
     public override bool ReadDirectoryEntry(object node, object desc, string pattern, string marker,

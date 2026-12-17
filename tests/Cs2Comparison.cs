@@ -52,8 +52,13 @@ internal static class Cs2Comparison
             {
                 var file = tree.Find(@"\" + path)?.File ?? throw new FileNotFoundException($"Missing in depot: {path}");
                 Compare(local, root, path, file, samples);
-                if (path.EndsWith("de_dust2.vpk")) StreamTest(local, root, path);
+                if (path.EndsWith("de_dust2.vpk"))
+                {
+                    RandomTest(local, root, path, file);
+                    StreamTest(local, root, path);
+                }
             }
+            CompareIcons(local, root);
             var after = ReadState(acf);
             if (after["buildid"].AsString() != build ||
                 after["InstalledDepots"][DepotId.ToString()]["manifest"].AsUnsignedLong() != installed)
@@ -65,6 +70,58 @@ internal static class Cs2Comparison
         {
             host.Unmount();
             Console.WriteLine($"Unmounted. WinFsp: {reader.Statistics}.");
+        }
+    }
+
+    private static void CompareIcons(string local, string root)
+    {
+        var icons = Cs2Assets.Icons(File.ReadAllBytes(Path.Combine(root, @"game\csgo\pak01_dir.vpk")));
+        if (icons.Count == 0) throw new InvalidDataException("No CS2 HUD icons found.");
+        long total = 0;
+        foreach (var group in icons.GroupBy(icon => icon.Path))
+        {
+            using var disk = Open(Path.Combine(local, group.Key));
+            using var remote = Open(Path.Combine(root, group.Key));
+            foreach (var icon in group.OrderBy(icon => icon.Offset))
+            {
+                if (icon.Length > 16 * 1024 * 1024) throw new InvalidDataException("Unexpected icon size.");
+                byte[] a = new byte[icon.Length], b = new byte[a.Length];
+                disk.Position = remote.Position = icon.Offset;
+                disk.ReadExactly(a);
+                remote.ReadExactly(b);
+                if (!a.AsSpan().SequenceEqual(b)) throw new InvalidDataException($"Icon mismatch in {group.Key} at {icon.Offset}.");
+                total += a.Length;
+            }
+        }
+        Console.WriteLine($"PASS {icons.Count} CS2 archived HUD/UI icon ranges, {total} bytes.");
+    }
+
+    private static void RandomTest(string local, string root, string path, DepotFile file)
+    {
+        using var disk = Open(Path.Combine(local, path));
+        // A synchronous Windows handle serializes even explicit-offset reads.
+        using var remote = new FileStream(Path.Combine(root, path), FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.RandomAccess | FileOptions.Asynchronous);
+        var rng = new Random(730);
+        var chunks = file.Chunks.Where(c => c.UncompressedLength >= 65536)
+            .OrderBy(_ => rng.Next()).Take(64).ToArray();
+        foreach (var (name, depth, start) in new[] { ("serial", 1, 0), ("parallel", 12, 32), ("repeat", 1, 32) })
+        {
+            double[] ms = new double[32];
+            var elapsed = Stopwatch.StartNew();
+            Parallel.For(0, 32, new ParallelOptions { MaxDegreeOfParallelism = depth }, i =>
+            {
+                var chunk = chunks[start + i];
+                long offset = (long)chunk.Offset + (name == "repeat" ? 32768 : 16384);
+                byte[] a = new byte[4096], b = new byte[4096];
+                if (RandomAccess.Read(disk.SafeFileHandle, a, offset) != a.Length) throw new EndOfStreamException();
+                long t = Stopwatch.GetTimestamp();
+                int n = RandomAccess.Read(remote.SafeFileHandle, b, offset);
+                ms[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+                if (n != a.Length || !a.AsSpan().SequenceEqual(b)) throw new InvalidDataException($"Mismatch at {offset}");
+            });
+            Array.Sort(ms);
+            Console.WriteLine($"PASS {name} 32 random 4 KiB: median {ms[16]:F2} ms, p95 {ms[30]:F2} ms, total {elapsed.Elapsed.TotalMilliseconds:F1} ms");
         }
     }
 

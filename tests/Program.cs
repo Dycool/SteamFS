@@ -135,6 +135,7 @@ Console.WriteLine("PASS coalescing and concurrency bound");
 var buffers = new List<byte[]>();
 var window = ChunkReader.Streaming((chunk, data) =>
 {
+    Assert(data[0] == 0, "Previous contents survived buffer reuse");
     buffers.Add(data);
     data[0] = 9;
     return Task.FromResult(data.Length);
@@ -145,10 +146,38 @@ for (int i = 0; i < 40; i++)
     Assert(window.Allocated <= 32 * mib, "Window overflow");
 }
 await window.ReadAsync(large, 39 * mib, 1, (a, _, _, _) => Assert(a[0] == 9, "Wrong cached byte"));
-Assert(buffers.Count == 40 && buffers[0][0] == 0, "Cache miss or uncleared eviction");
+Assert(buffers.Count == 40 && buffers.Distinct().Count() == 32, "Cache miss or excess allocation");
 window.Dispose();
 Assert(window.Allocated == 0 && buffers.All(b => b[0] == 0), "Data survived dispose");
 Console.WriteLine("PASS window bound, cache hit, eviction and unmount cleanup");
+int requestedChunks = 0;
+using (var priority = ChunkReader.Streaming((chunk, data) =>
+{
+    Interlocked.Increment(ref requestedChunks);
+    return Task.FromResult(data.Length);
+}))
+{
+    await priority.ReadAsync(large, 0, 1, (_, _, _, _) => { });
+    for (int i = 1; i <= 40; i++) await priority.WarmAsync(large, i);
+    await priority.ReadAsync(large, 0, 1, (_, _, _, _) => { });
+    Assert(requestedChunks == 41 && priority.Allocated <= 32 * mib, "Speculation evicted demand");
+}
+Console.WriteLine("PASS demand retention under speculative pressure");
+Assert(ChunkReader.TargetMiB(512) == 32 && ChunkReader.TargetMiB(6144) == 1638 &&
+    ChunkReader.TargetMiB(32768) == 8192, "Available memory budget");
+var binary = File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+var module = new DepotFile(new FileData { FileName = "cmd.exe", TotalSize = (uint)binary.Length,
+    Chunks = [Chunk(0, (uint)binary.Length)] }, (_, buffer) =>
+{
+    binary.CopyTo(buffer, 0);
+    return Task.FromResult(binary.Length);
+});
+using (var peReader = ChunkReader.Streaming(Fill))
+{
+    var imports = await StartupReads.Imports(module, peReader);
+    Assert(imports.Any(s => s.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)), "No PE imports found");
+}
+Console.WriteLine("PASS adaptive budget and Windows executable imports");
 
 var game = new Game(12, "A: Study/Edition");
 Assert(game.Folder == "A_ Study_Edition [12]", "Unsafe game folder");
@@ -177,9 +206,71 @@ Assert(!Game.IsWindowsBaseDepot(spec), "Non-Windows depot selected");
 Console.WriteLine("PASS library names, lazy resolution, launch links, Windows filtering and depot order");
 
 if (args is [string drive] && drive.Length == 2 && char.IsAsciiLetter(drive[0]) && drive[1] == ':')
+{
     TestDrive(drive.ToUpperInvariant());
+    TestChanges(drive.ToUpperInvariant());
+}
 else if (args.Length != 0)
     throw new ArgumentException("Supply an unused drive letter such as S:");
+
+static void TestChanges(string drive)
+{
+    string db = Path.Combine(Path.GetTempPath(), "SteamFS-test-" + Guid.NewGuid().ToString("N"));
+    var file = new FileData { FileName = "base.bin", FileHash = new byte[20], TotalSize = 17, Chunks = [Chunk(0, 17)] };
+    var manifest = new DepotManifest { Files = [file], CreationTime = DateTime.UtcNow };
+    var game = new Game(777, "Example");
+    string root = drive + @"\" + game.Folder + @"\Files\";
+    for (int pass = 0; pass < 2; pass++)
+    {
+        using var store = new Overlay(db);
+        using var reader = new ChunkReader();
+        var tree = VolumeTree.Library([game], _ => Task.FromResult<List<MountedDepot>>([new(manifest, Fill)]), store);
+        using var host = new FileSystemHost(new DepotVolume(tree, reader));
+        Assert(host.Mount(drive, null, false, 0) >= 0, "Mount failed");
+        try
+        {
+            if (pass == 0)
+            {
+                Directory.CreateDirectory(root + "cfg");
+                File.WriteAllText(root + @"cfg\save", "old");
+                File.WriteAllText(root + @"cfg\temp", "new");
+                File.Move(root + @"cfg\temp", root + @"cfg\save", true);
+                File.AppendAllText(root + @"cfg\save", "!");
+                File.WriteAllText(root + @"cfg\Other", "first");
+                File.WriteAllText(root + @"cfg\replacement", "second");
+                File.Move(root + @"cfg\replacement", root + @"cfg\OTHER", true);
+                File.WriteAllText(root + "gone", "delete");
+                File.Delete(root + "gone");
+                using var output = File.OpenWrite(root + "base.bin");
+                output.Position = 5;
+                output.Write([41, 42, 43]);
+                output.Position = 6;
+                output.WriteByte(80);
+                output.SetLength(10);
+                output.SetLength(12);
+                output.Flush(true);
+            }
+            Assert(File.ReadAllText(root + @"cfg\save") == "new!", "Save replace");
+            Assert(File.ReadAllText(root + @"cfg\other") == "second", "Case-insensitive save replace");
+            Assert(!File.Exists(root + "gone") && !File.Exists(root + @"cfg\temp"), "Delete/rename");
+            Assert(File.ReadAllBytes(root + "base.bin").SequenceEqual(new byte[] {0,1,2,3,4,41,80,43,8,9,0,0}), "Overlay read");
+        }
+        finally { host.Unmount(); }
+        Assert(store.Ranges(game.Id, "base.bin", 0, 17).Sum(r => r.Data.Length) == 3,
+            "Stored data beyond actual writes");
+    }
+    using (var store = new Overlay(db))
+    {
+        file.FileHash[0] = 1;
+        var changed = VolumeTree.FromDepots(@"\Files", [new(manifest, Fill)]);
+        changed.AppId = game.Id;
+        try { changed.Attach(store); throw new Exception("Stale base accepted"); }
+        catch (IOException ex) when (ex.Message.Contains("Base file changed")) { }
+        Assert(store.Ranges(game.Id, "base.bin", 0, 17).Sum(r => r.Data.Length) == 3,
+            "Base conflict damaged existing edits");
+    }
+    Console.WriteLine("PASS persistent overlay, atomic replacement, append, delete, overwrite and truncate");
+}
 
 static void TestDrive(string drive)
 {

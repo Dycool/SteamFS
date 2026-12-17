@@ -3,17 +3,22 @@ using FileInfo = Fsp.Interop.FileInfo;
 
 namespace SteamFS;
 
-// A tree is built privately, then published as an immutable directory snapshot.
-internal sealed class VolumeTree
+// The library catalog is immutable. Each game's tree serializes its own edits.
+internal sealed partial class VolumeTree
 {
     internal sealed class Entry(string path, FileInfo info, DepotFile? file, byte[]? shortcut)
     {
-        public readonly string Path = path;
-        public readonly string Name = System.IO.Path.GetFileName(path);
-        public readonly FileInfo Info = info;
-        public readonly DepotFile? File = file;
+        public string Path = path;
+        public string Name = System.IO.Path.GetFileName(path);
+        public FileInfo Info = info;
+        public DepotFile? File = file;
+        public VolumeTree Owner = null!;
+        public volatile bool Modified;
+        public ulong BaseLength;
+        public string Source = "";
+        public int WarmStarted;
         public readonly byte[]? Shortcut = shortcut;
-        public readonly List<Entry>? Children = file == null && shortcut == null ? [] : null;
+        public List<Entry>? Children = file == null && shortcut == null ? [] : null;
         public Lazy<Task<VolumeTree>>? Subtree;
     }
 
@@ -25,22 +30,31 @@ internal sealed class VolumeTree
 
     private VolumeTree(string path, DateTime time) => Root = Add(path, null, time);
 
-    public static VolumeTree Library(IEnumerable<Game> games, Func<uint, Task<List<MountedDepot>>> open)
+    public static VolumeTree Library(IEnumerable<Game> games, Func<uint, Task<List<MountedDepot>>> open,
+        Overlay? overlay = null, string? drive = null)
     {
         var time = DateTime.UtcNow;
         var tree = new VolumeTree(@"\", time);
+        tree.Writable = overlay != null;
         var gate = new SemaphoreSlim(1);
         foreach (var game in games)
         {
             var parent = tree.Add(Path.Combine(@"\", game.Folder), tree.Root, time);
             var files = tree.Add(Path.Combine(parent.Path, "Files"), parent, time);
-            tree.Add(Path.Combine(parent.Path, "Play via Steam.url"), parent, time, shortcut: game.Shortcut);
+            var link = game.Shortcut;
+            if (game.Id == 730 && drive != null)
+                link = [.. link, .. System.Text.Encoding.ASCII.GetBytes(
+                    $"IconFile={drive}{files.Path}\\game\\bin\\win64\\cs2.exe\r\nIconIndex=0\r\n")];
+            tree.Add(Path.Combine(parent.Path, "Play via Steam.url"), parent, time, shortcut: link);
+            files.Owner = tree;
             files.Subtree = new Lazy<Task<VolumeTree>>(async () =>
             {
                 await gate.WaitAsync().ConfigureAwait(false);
                 try
                 {
                     var subtree = FromDepots(files.Path, await open(game.Id).ConfigureAwait(false));
+                    subtree.AppId = game.Id;
+                    if (overlay != null) subtree.Attach(overlay);
                     Interlocked.Add(ref tree.size, subtree.size);
                     return subtree;
                 }
@@ -58,7 +72,8 @@ internal sealed class VolumeTree
 
     public Entry? Find(string name)
     {
-        if (entries.TryGetValue(name, out var entry)) return entry;
+        lock (this)
+            if (entries.TryGetValue(name, out var entry)) return entry;
         // Only descend for requests below \Game [id]\Files. Probing a game's
         // directory or reading its launch shortcut must not resolve depots.
         if (name.Length < 2) return null;
@@ -68,7 +83,7 @@ internal sealed class VolumeTree
         if (folderEnd < 0 || !entries.TryGetValue(name[..folderEnd], out var folder)
             || folder.Subtree == null) return null;
         var subtree = folder.Subtree.Value.GetAwaiter().GetResult();
-        return subtree.entries.GetValueOrDefault(name);
+        lock (subtree) return subtree.entries.GetValueOrDefault(name);
     }
 
     public static VolumeTree FromDepots(string path, IReadOnlyList<MountedDepot> depots)
@@ -135,7 +150,7 @@ internal sealed class VolumeTree
             IndexNumber = (ulong)Interlocked.Increment(ref nextIndex)
         };
         this.size = checked(this.size + (long)info.AllocationSize);
-        var entry = new Entry(path, info, file, shortcut);
+        var entry = new Entry(path, info, file, shortcut) { Owner = this, BaseLength = size };
         entries.Add(path, entry);
         parent?.Children!.Add(entry);
         return entry;

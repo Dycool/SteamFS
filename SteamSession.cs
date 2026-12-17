@@ -14,6 +14,7 @@ internal sealed class SteamSession : IDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly ConcurrentBag<SteamDepot> opened = new();
     private Client cdn = null!;
+    public string Profile { get; private set; } = "anonymous";
 
     public async Task ConnectAsync(bool qr, SteamLogin? saved = null, bool remember = false)
     {
@@ -45,6 +46,7 @@ internal sealed class SteamSession : IDisposable
                         throw new IOException($"Steam login failed ({login.Result})." +
                             (saved != null ? " Run SteamFS login to renew the session." : ""));
                     if (remember && qr) SessionStore.Current.Save(loginData!);
+                    if (loginData != null) Profile = steam.SteamID!.ConvertToUInt64().ToString();
                     break;
                 default:
                     continue;
@@ -151,18 +153,29 @@ internal sealed class SteamSession : IDisposable
     public async Task<List<MountedDepot>> OpenGameAsync(uint appId)
     {
         var depots = await DepotsAsync(appId);
-        var selected = new List<MountedDepot>();
+        var candidates = new List<(uint Id, ulong Gid)>();
         foreach (var item in depots.Children)
         {
             if (!uint.TryParse(item.Name, out uint id) || !Game.IsWindowsBaseDepot(item)) continue;
             ulong gid = item["manifests"]["public"]["gid"].AsUnsignedLong();
             if (gid == 0) continue;
-            try { selected.Add(await OpenAsync(appId, id, gid)); }
+            candidates.Add((id, gid));
+        }
+        // Keep Valve's mount order even if a later manifest finishes first.
+        using var limit = new SemaphoreSlim(4);
+        async Task<MountedDepot?> Resolve(uint id, ulong gid)
+        {
+            await limit.WaitAsync();
+            try { return await OpenAsync(appId, id, gid); }
             catch (UnauthorizedAccessException)
             {
                 Console.Error.WriteLine($"Skipping restricted depot {id} for app {appId}. Files may be incomplete.");
+                return null;
             }
+            finally { limit.Release(); }
         }
+        var results = await Task.WhenAll(candidates.Select(item => Resolve(item.Id, item.Gid)));
+        var selected = results.OfType<MountedDepot>().ToList();
         if (selected.Count == 0) throw new IOException($"No supported Windows base depots for {appId}.");
         return selected;
     }

@@ -1,8 +1,8 @@
 # SteamFS
 
-SteamFS presents your Steam library as a read-only Windows drive. Your PC reads authorized game data directly from Steam's content servers on demand. SteamFS runs locally, hosts no files, has no intermediary server and keeps only a temporary 32 MiB decoded chunk window.
+SteamFS presents your Steam library as a Windows drive. Your PC streams authorized game data directly from Steam's content servers into a temporary RAM window. SteamFS hosts no game files. Changes made inside a game's `Files` folder persist locally.
 
-**Status** — Live random reads and memory mapping passed on the merged Team Fortress 2 dedicated server depots. Windows executed a local test program through a synthetic library. Personal library sign-in, Steam shortcut activation and full game launch remain unverified.
+**Experimental.** Account library mounting and direct launch of Counter-Strike 2 into a local Mirage session have been tested. Cold loads can take several minutes. Back up important saves.
 
 ## Try it
 
@@ -63,19 +63,34 @@ SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]
 ```
 
 - `game` and `check-game` show a single app using the library layout. `mount` and `check` put a single depot at the drive root. These commands default to anonymous access. Another test pair is `1007 1004` for the [Windows Steamworks redistributables](https://steamdb.info/app/1007/depots/).
-- For a depot licensed to your own account, append `--qr` in a private, interactive terminal. Scan the challenge in Steam Guard and review the sign-in request. SteamFS asks for a nonpersistent session and saves no credentials or tokens. The QR flow has compiled but has not been tested with a personal account.
+- For a depot licensed to your own account, append `--qr` in a private, interactive terminal. Scan the challenge in Steam Guard and review the sign-in request. SteamFS asks for a nonpersistent session and saves no credentials or tokens in this mode.
 - Only the current public branch of a directly listed depot is supported. A free store listing does not necessarily grant anonymous download access. Steam must issue a depot key and authorize the manifest. Use only content you have permission to access. Review the [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/), including third-party software and automation restrictions, and any game-specific terms. This project has no Valve endorsement.
+
+## Local writes
+
+The `library` and `game` commands enable writes under each game's `Files` folder. `check`, `check-game` and single-depot `mount` remain read-only.
+
+SteamFS keeps an SQLite database in `%LOCALAPPDATA%\SteamFS\overlays\<SteamID>\changes.db`. Anonymous sessions share the `anonymous` profile on the current Windows account. Each profile allows one writable mount at a time. All programs with write access to the mount can make persistent changes, including changes to executable files.
+
+* Each write stores just the bytes written, indexed by game, file and offset. Untouched ranges come from Steam. Truncation followed by extension reads back zeros. A program that rewrites an entire file will store that entire file locally.
+* File replacement, rename and deletion use SQLite transactions with write-ahead logging and full synchronization. A partially edited file depends on its original manifest hash. If the base changes, SteamFS refuses to load the affected game and preserves the edits. Automatic migration is currently unavailable.
+* For a backup, close games, unmount and copy the whole profile directory, including any journal files. Logout leaves local edits in place. The database is local to this PC and separate from Steam Cloud.
+* Directory renames, alternate data streams and full NTFS metadata support are outside the current implementation. A crash can lose changes still buffered by an application or Windows.
 
 ## What a 4 KiB read costs
 
 [SteamPipe](https://partner.steamgames.com/doc/sdk/uploading) divides file content into independently compressed and encrypted chunks, commonly around 1 MiB. A read inside one chunk requires that chunk. A read straddling a boundary requires both. CDN traffic depends on compression and the requests Windows actually sends to WinFsp.
 
-1. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client, filters eligible servers, and tries up to three times on transient errors. Remount to refresh the manifest or recover a lost session.
+1. SteamFS resolves up to four depots at once, preserving the original mount order. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client and distributes overlapping requests across up to four eligible Steam hosts. Transient errors get up to three attempts. Remount to refresh the manifest or recover a lost session.
 2. `DepotVolume` builds a case-insensitive directory tree with 64-bit sizes. Enumeration and metadata queries require no asset data. Links, conflicting paths and unsupported chunk layouts fail at mount time. Timestamps use the manifest creation time.
 3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. SteamKit2 processes each complete chunk, checking decompressed length and Adler-32. Reads stop at EOF.
-4. Up to 16 parallel transfers share a 32 MiB decoded buffer budget including active downloads. Sequential reads can request up to 14 following chunks. Eviction and unmount clear the buffers. No game asset cache is written to disk.
+4. Up to 16 parallel transfers share a decoded buffer budget including active downloads. Every three seconds SteamFS checks available physical memory plus the buffers it can reclaim. It targets 80% of the amount above 4 GiB, bounded between 32 MiB and 8 GiB. It allocates buffers on demand, preferentially evicts unused predictions and cuts the target further when Windows reports under 2 GiB available. Active requests can finish as the budget shrinks. Eviction and unmount clear the buffers. SteamFS writes no downloaded asset cache or launch history to disk.
+
+Sequential reads can request up to ten following chunks. Reads of executables, DLLs and VPK indexes also get short read-ahead. For Windows games, SteamFS parses executable imports and looks up nearby DLLs in the same manifest directory. This is a hint, since an executable cannot predict every dynamic load or map selection. CS2 also has a specific VPK index reader for HUD icons. Opening an executable for icon extraction can trigger these reads.
 
 That buffer bound covers only SteamFS's mount reader. The manifest, file tree, runtime, SteamKit's pooled buffers, decompression workspace and Windows file cache also use memory. The diagnostic check uses a separate reference chunk. [Windows caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching), paging, memory mapping and other processes can cause additional I/O. There is no guarantee of zero physical disk writes.
+
+The mount reports cumulative counters every five seconds. CDN payload includes successful prefetches. Distinct requested size counts the compressed length of each requested manifest chunk once, including startup metadata reads. Repeat size counts successful re-downloads. Fetch time sums overlapping transfers, so it can exceed elapsed time. All counters reset on remount.
 
 ## Measured results
 
@@ -107,7 +122,9 @@ dotnet run --project tests -- cs2 S:
 
 The test finds `appmanifest_730.acf` via Steam's library list. You can also supply its path after the drive letter. It checks the installed content depot against the live public manifest, mounts that depot anonymously, and opens both sets of files read-only. A different manifest, an update during the run, a missing file, or any mismatch fails the test. It never launches CS2.
 
-Each archive gets six checks at identical offsets on both drives. Three 4 KiB reads sample the header, a chunk interior and the boundary between two actual SteamPipe chunks. The test also maps 64 KiB, requests 4 KiB with only 137 bytes remaining and reads exactly at EOF.
+Each of four archives gets six checks at identical offsets on both drives. Three 4 KiB reads sample the header, a chunk interior and the boundary between two actual SteamPipe chunks. The test also maps 64 KiB, requests 4 KiB with only 137 bytes remaining and reads exactly at EOF.
+
+The extended comparison adds 96 seeded 4 KiB reads in Dust II, a 64 MiB sequential comparison and a byte comparison of numbered archive ranges listed under `panorama/images/icons/` in the CS2 VPK directory. The repeat group targets different offsets within the parallel group's chunks. Windows caching can affect all three groups. The local installation is used only as a test reference.
 
 On 17 December 2026, build `27459479`, content depot `2347770`, manifest `2937179926468589707` matched the local installation. **All 24 checks passed** across `game/csgo/pak01_000.vpk`, `game/csgo/pak01_dir.vpk`, `game/csgo/maps/de_dust2.vpk` and `game/core/pak01_000.vpk`.
 
@@ -127,11 +144,11 @@ dotnet run --project tests
 dotnet run --project tests -- S:
 ```
 
-The first command exercises synthetic chunk maps, EOF, an 8 GiB seek, error cleanup, coalescing and the concurrency limit. The second also mounts a temporary test volume, checks write rejection and runs the local Windows `cmd.exe` through the drive with a fixed exit code. Neither test contacts Steam.
+The first command exercises synthetic chunk maps, EOF, an 8 GiB seek, error cleanup, coalescing, memory limits and executable import parsing. The second also mounts temporary test volumes, checks write rejection, runs the local Windows `cmd.exe` through the drive with a fixed exit code and verifies edits after remount. Neither test contacts Steam.
 
 ## Scope and next steps
 
-The next milestone is a small authorized game with a separate writable overlay for changed files and a repeatable launch test. The current mount cannot persist changes. There is no Steam client registration, automatic update handling, SSD or offline mode. DRM, anti-cheat, DirectStorage, achievements, multiplayer and games with mandatory installation steps remain unverified. No executable patching or process injection is used.
+There is no Steam client registration, automatic update handling or offline mode. DRM, anti-cheat, DirectStorage, achievements, multiplayer and games with mandatory installation steps remain unverified. No executable patching or process injection is used.
 
 ### Related work
 

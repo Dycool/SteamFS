@@ -75,6 +75,9 @@ try
     var saved = library && !qr ? SessionStore.Current.Load() : null;
     await session.ConnectAsync(qr, saved);
     using var reader = ChunkReader.Streaming();
+    using var changes = library || args[0] == "game" ? new Overlay(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SteamFS", "overlays", session.Profile)) : null;
     VolumeTree tree;
     List<MountedDepot> depots = [];
     string checkRoot = root;
@@ -83,12 +86,12 @@ try
         bool authenticated = qr || saved != null;
         var games = authenticated ? await session.GamesAsync() : await session.LocalGamesAsync();
         Console.WriteLine($"{games.Length} games in the {(authenticated ? "account" : "local")} catalog.");
-        tree = VolumeTree.Library(games, session.OpenGameAsync);
+        tree = VolumeTree.Library(games, session.OpenGameAsync, changes, drive);
     }
     else if (gameMode)
     {
         var game = new Game(appId, "App");
-        tree = VolumeTree.Library([game], async id => depots = await session.OpenGameAsync(id));
+        tree = VolumeTree.Library([game], async id => depots = await session.OpenGameAsync(id), changes, drive);
         checkRoot = Path.Combine(root, game.Folder, "Files");
     }
     else
@@ -103,7 +106,7 @@ try
     if (status < 0) throw new IOException($"WinFsp mount failed (0x{status:X8}).");
     try
     {
-        Console.WriteLine($"Mounted read-only at {drive}");
+        Console.WriteLine(changes == null ? $"Mounted read-only at {drive}" : $"Mounted at {drive} with local writes.");
         if (args[0] is "check" or "check-game")
         {
             Console.WriteLine($"Root entries: {Directory.EnumerateFileSystemEntries(checkRoot).Count()}");
@@ -113,6 +116,8 @@ try
         else
         {
             Console.WriteLine("Press Ctrl+C to unmount.");
+            using var report = new Timer(_ => Console.WriteLine($"{DateTime.Now:HH:mm:ss} {reader.Statistics}"),
+                null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
             stop.WaitOne();
         }
     }
