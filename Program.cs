@@ -8,6 +8,18 @@ using SteamKit2;
 Console.WriteLine("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos");
 Console.WriteLine("https://github.com/winfsp/winfsp");
 
+static string StopEvent(char drive) => $@"Local\SteamFS-Stop-{char.ToUpperInvariant(drive)}";
+if (args is ["unmount", { Length: 2 } letter] && char.IsAsciiLetter(letter[0]) && letter[1] == ':')
+{
+    if (!EventWaitHandle.TryOpenExisting(StopEvent(letter[0]), out var signal))
+    {
+        Console.Error.WriteLine("No SteamFS mount found for that letter.");
+        return 1;
+    }
+    using (signal) signal.Set();
+    return 0;
+}
+
 bool qr = args.LastOrDefault() == "--qr";
 if (qr) args = args[..^1];
 bool library = args is ["library", _];
@@ -18,7 +30,7 @@ if (!(library || (gameMode && uint.TryParse(args[1], out appId))
         && uint.TryParse(args[2], out depotId)))
     || args[^1].Length != 2 || !char.IsAsciiLetter(args[^1][0]) || args[^1][1] != ':')
 {
-    Console.Error.WriteLine("Usage: SteamFS library <drive:>");
+    Console.Error.WriteLine("Usage: SteamFS library <drive:> [--qr]");
     Console.Error.WriteLine("       SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]");
     Console.Error.WriteLine("       SteamFS <game|check-game> <app-id> <drive:> [--qr]");
     return 2;
@@ -35,15 +47,15 @@ if (Directory.GetLogicalDrives().Contains(root, StringComparer.OrdinalIgnoreCase
 try
 {
     using var session = new SteamSession();
-    await session.ConnectAsync(library || qr);
+    await session.ConnectAsync(qr);
     var reader = new ChunkReader();
     VolumeTree tree;
     List<MountedDepot> depots = [];
     string checkRoot = root;
     if (library)
     {
-        var games = await session.GamesAsync();
-        Console.WriteLine($"{games.Length} games reported by Steam.");
+        var games = qr ? await session.GamesAsync() : await session.LocalGamesAsync();
+        Console.WriteLine($"{games.Length} games in the {(qr ? "account" : "local")} catalog.");
         tree = VolumeTree.Library(games, session.OpenGameAsync);
     }
     else if (gameMode)
@@ -58,7 +70,7 @@ try
         tree = VolumeTree.FromDepots(@"\", depots);
     }
     using var host = new FileSystemHost(new DepotVolume(tree, reader));
-    using var stop = new ManualResetEventSlim();
+    using var stop = new EventWaitHandle(false, EventResetMode.ManualReset, StopEvent(drive[0]));
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Set(); };
     int status = host.Mount(drive, null, true, 0);
     if (status < 0) throw new IOException($"WinFsp mount failed (0x{status:X8}).");
@@ -74,7 +86,7 @@ try
         else
         {
             Console.WriteLine("Press Ctrl+C to unmount.");
-            stop.Wait();
+            stop.WaitOne();
         }
     }
     finally

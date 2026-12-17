@@ -16,7 +16,9 @@ From the repository root, pick a free drive letter and run
 dotnet run -- library S:
 ```
 
-In a private terminal, scan the QR code with Steam Guard in the Steam mobile app and review the sign-in request. Open the drive in Explorer. Each game reported by Steam has a folder named `Title [AppID]`. SteamFS requests played free games and family licenses too. Visibility and depot access depend on Steam's response.
+Open the drive in Explorer. The default uses the running Steam profile's library cache filenames and local Steam installation records. It requests public title metadata from Steam in batches and mounts folders named `Title [AppID]`. No separate account sign-in is needed. The list can include stale entries, demos and other installed titles, and miss games without local metadata. It is not proof of ownership.
+
+This mode contacts Steam anonymously. It cannot inherit the desktop client's download authorization. For an account catalog including played free games and family licenses, use `dotnet run -- library S: --qr` and approve the Steam Guard request in a private terminal. SteamFS does not read the Steam client's saved authentication tokens. In either mode, automatic selection skips depots for which Steam denies access, so the resulting game folder may be incomplete.
 
 | Inside each game | What happens |
 | --- | --- |
@@ -44,10 +46,11 @@ To keep the drive mounted for Explorer or other applications, run
 dotnet run --no-build -- game 232250 S:
 ```
 
-Close open files and press **Ctrl+C** in that terminal to unmount. An occupied letter is rejected. SteamFS leaves existing Steam libraries and installation records alone.
+Close open files and press **Ctrl+C** in that terminal or run `dotnet run -- unmount S:` from another terminal. An occupied letter is rejected. SteamFS leaves existing Steam libraries and installation records alone.
 
 ```text
-SteamFS library <drive:>
+SteamFS library <drive:> [--qr]
+SteamFS unmount <drive:>
 SteamFS <game|check-game> <app-id> <drive:> [--qr]
 SteamFS <mount|check> <app-id> <depot-id> <drive:> [--qr]
 ```

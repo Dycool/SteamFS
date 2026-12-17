@@ -82,6 +82,27 @@ internal sealed class SteamSession : IDisposable
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
     }
 
+    public async Task<Game[]> LocalGamesAsync()
+    {
+        var games = new List<Game>();
+        var apps = steam.GetHandler<SteamApps>()!;
+        // Resolve names in small batches without holding full product data for the library.
+        foreach (var batch in LocalCatalog.AppIds().Chunk(40))
+        {
+            var requests = batch.Select(id => new SteamApps.PICSRequest(id));
+            var products = await apps.PICSGetProductInfo(requests, []);
+            if (products.Results == null) continue;
+            foreach (var (id, info) in products.Results.SelectMany(r => r.Apps))
+            {
+                var common = info.KeyValues["common"];
+                if (common["type"].Value?.ToLowerInvariant() is "game" or "demo" or "mod" or "application")
+                    games.Add(new Game(id, common["name"].Value ?? ""));
+            }
+        }
+        if (games.Count == 0) throw new IOException("No local games found. Start Steam or use library with --qr.");
+        return games.DistinctBy(g => g.Id).ToArray();
+    }
+
     public async Task<Game[]> GamesAsync()
     {
         var player = steam.GetHandler<SteamUnifiedMessages>()!.CreateService<Player>();
@@ -130,7 +151,11 @@ internal sealed class SteamSession : IDisposable
             if (!uint.TryParse(item.Name, out uint id) || !Game.IsWindowsBaseDepot(item)) continue;
             ulong gid = item["manifests"]["public"]["gid"].AsUnsignedLong();
             if (gid == 0) continue;
-            selected.Add(await OpenAsync(appId, id, gid));
+            try { selected.Add(await OpenAsync(appId, id, gid)); }
+            catch (UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Skipping restricted depot {id} for app {appId}. Files may be incomplete.");
+            }
         }
         if (selected.Count == 0) throw new IOException($"No supported Windows base depots for {appId}.");
         return selected;
