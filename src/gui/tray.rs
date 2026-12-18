@@ -1,0 +1,339 @@
+use super::{Desktop, ICON, Phase};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+};
+use winreg::{
+    RegKey,
+    enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
+};
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const PREFS: &str = r"Software\SteamFS";
+
+// Scope startup to the current user. Quotes keep spaces in a portable install path intact.
+fn command(exe: &Path) -> Result<String> {
+    let path = exe.to_str().context("Unsupported SteamFS path")?;
+    ensure!(
+        exe.is_absolute() && !path.contains('"'),
+        "Invalid startup path"
+    );
+    let cmd = format!(r#""{path}" --tray"#);
+    ensure!(
+        cmd.encode_utf16().count() < 260,
+        "Move SteamFS to a shorter path to use Windows startup."
+    );
+    Ok(cmd)
+}
+fn starts_with_windows() -> bool {
+    let Some(cmd) = std::env::current_exe().ok().and_then(|p| command(&p).ok()) else {
+        return false;
+    };
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN)
+        .and_then(|k| k.get_value::<String, _>("SteamFS"))
+        .is_ok_and(|v| v == cmd)
+}
+fn startup(enable: bool) -> Result<()> {
+    let cmd = command(&std::env::current_exe()?)?;
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(RUN, KEY_READ | KEY_SET_VALUE)?;
+    match key.get_value::<String, _>("SteamFS") {
+        Ok(value) => ensure!(
+            value == cmd || value.to_lowercase().ends_with(r#"\steamfs.exe" --tray"#),
+            "Another startup command uses the SteamFS name."
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !enable {
+                return Ok(());
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if enable {
+        key.set_value("SteamFS", &cmd)?;
+    } else {
+        key.delete_value("SteamFS")?;
+    }
+    Ok(())
+}
+fn minimize_setting() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(PREFS)
+        .and_then(|k| k.get_value::<u32, _>("MinimizeToTray"))
+        .unwrap_or_default()
+        != 0
+}
+
+pub struct Instance {
+    _lock: File,
+    signal: PathBuf,
+    checked: Instant,
+}
+impl Instance {
+    pub fn acquire(root: &Path, quiet: bool) -> Result<Option<Self>> {
+        fs::create_dir_all(root)?;
+        let signal = root.join("show-dashboard");
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("desktop.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {
+                let _ = fs::remove_file(&signal);
+                Ok(Some(Self {
+                    _lock: lock,
+                    signal,
+                    checked: Instant::now(),
+                }))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !quiet {
+                    fs::write(signal, [])?;
+                }
+                Ok(None)
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+    pub fn reopen(&mut self) -> bool {
+        if self.checked.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.checked = Instant::now();
+        self.signal.exists() && fs::remove_file(&self.signal).is_ok()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Show,
+    Hide,
+    Login,
+    Mount,
+    Unmount,
+    Drive,
+    Library,
+    Startup,
+    Minimize,
+    Exit,
+}
+impl Action {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "show" => Self::Show,
+            "hide" => Self::Hide,
+            "sign" => Self::Login,
+            "mount" => Self::Mount,
+            "unmount" => Self::Unmount,
+            "drive" => Self::Drive,
+            "library" => Self::Library,
+            "startup" => Self::Startup,
+            "minimize" => Self::Minimize,
+            "exit" => Self::Exit,
+            _ => return None,
+        })
+    }
+}
+
+pub struct Tray {
+    icon: TrayIcon,
+    actions: mpsc::Receiver<Action>,
+    pub minimize: CheckMenuItem,
+    startup: CheckMenuItem,
+    sign: MenuItem,
+    mount: MenuItem,
+    unmount: MenuItem,
+    drive: MenuItem,
+    library: MenuItem,
+    hide: MenuItem,
+    summary: MenuItem,
+    previous: String,
+    pub instance: Instance,
+}
+impl Tray {
+    pub fn new(ctx: &eframe::egui::Context, instance: Instance) -> Result<Self> {
+        let show = MenuItem::with_id("show", "Show SteamFS", true, None);
+        let hide = MenuItem::with_id("hide", "Hide to tray", true, None);
+        let sign = MenuItem::with_id("sign", "Sign in with Steam…", true, None);
+        let mount = MenuItem::with_id("mount", "Mount library", false, None);
+        let unmount = MenuItem::with_id("unmount", "Unmount drive…", false, None);
+        let drive = MenuItem::with_id("drive", "Open drive", false, None);
+        let library = MenuItem::with_id("library", "Game library", false, None);
+        let startup = CheckMenuItem::with_id(
+            "startup",
+            "Start with Windows",
+            true,
+            starts_with_windows(),
+            None,
+        );
+        let minimize = CheckMenuItem::with_id(
+            "minimize",
+            "Minimize to tray",
+            true,
+            minimize_setting(),
+            None,
+        );
+        let exit = MenuItem::with_id("exit", "Quit SteamFS", true, None);
+        let summary = MenuItem::new("SteamFS", false, None);
+        let menu = Menu::with_items(&[
+            &summary,
+            &PredefinedMenuItem::separator(),
+            &show,
+            &hide,
+            &library,
+            &drive,
+            &PredefinedMenuItem::separator(),
+            &sign,
+            &mount,
+            &unmount,
+            &PredefinedMenuItem::separator(),
+            &startup,
+            &minimize,
+            &PredefinedMenuItem::separator(),
+            &exit,
+        ])?;
+        let icon = TrayIconBuilder::new()
+            .with_tooltip("SteamFS")
+            .with_menu_on_left_click(false)
+            .with_menu(Box::new(menu))
+            .with_icon(Icon::from_rgba(ICON.to_vec(), 256, 256)?)
+            .build()?;
+        let (tx, actions) = mpsc::channel();
+        let wake = ctx.clone();
+        let clicks = tx.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                let _ = clicks.send(Action::Show);
+                wake.request_repaint();
+            }
+        }));
+        let wake = ctx.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if let Some(action) = Action::parse(event.id.as_ref()) {
+                let _ = tx.send(action);
+                wake.request_repaint();
+            }
+        }));
+        Ok(Self {
+            icon,
+            actions,
+            minimize,
+            startup,
+            sign,
+            mount,
+            unmount,
+            drive,
+            library,
+            hide,
+            summary,
+            previous: String::new(),
+            instance,
+        })
+    }
+    pub fn next(&self) -> Option<Action> {
+        self.actions.try_recv().ok()
+    }
+    pub fn setting(&self, action: Action) -> Result<()> {
+        match action {
+            Action::Startup => {
+                let result = startup(self.startup.is_checked());
+                self.startup.set_checked(starts_with_windows());
+                result.context("Windows startup could not be changed")
+            }
+            Action::Minimize => {
+                let result = RegKey::predef(HKEY_CURRENT_USER)
+                    .create_subkey_with_flags(PREFS, KEY_SET_VALUE)
+                    .and_then(|(key, _)| {
+                        key.set_value("MinimizeToTray", &u32::from(self.minimize.is_checked()))
+                    });
+                self.minimize.set_checked(minimize_setting());
+                result.context("Could not save your minimize preference")
+            }
+            _ => Ok(()),
+        }
+    }
+    pub fn sync(&mut self, app: &Desktop) {
+        let mounted = app.phase == Phase::Mounted;
+        let idle = app.phase == Phase::Idle;
+        let status = match app.phase {
+            Phase::Idle if app.renew || !app.saved => "Sign in required".to_owned(),
+            Phase::Idle => "Not mounted".into(),
+            Phase::Signing => "Signing in…".into(),
+            Phase::Mounting => "Connecting…".into(),
+            Phase::Mounted => format!(
+                "{}:  ·  {} games  ·  {:.1} MiB/s",
+                app.drive,
+                app.games,
+                app.speed.back().unwrap_or(&0.)
+            ),
+            Phase::Stopping => "Stopping…".into(),
+        };
+        let key = format!(
+            "{status}-{}-{}-{}-{}-{}",
+            app.drive,
+            app.hidden,
+            app.library.busy(),
+            app.driver,
+            app.saved
+        );
+        if key == self.previous {
+            return;
+        }
+        self.previous = key;
+        let _ = self.icon.set_tooltip(Some(format!("SteamFS  ·  {status}")));
+        self.summary.set_text(status);
+        self.hide.set_enabled(!app.hidden);
+        self.sign.set_enabled(idle);
+        self.sign.set_text(if app.saved {
+            "Sign in again…"
+        } else {
+            "Sign in with Steam…"
+        });
+        self.mount
+            .set_text(format!("Mount library on {}:", app.drive));
+        self.mount
+            .set_enabled(idle && app.driver && app.saved && !app.renew);
+        self.unmount.set_enabled(mounted && !app.library.busy());
+        self.drive.set_enabled(mounted);
+        self.library.set_enabled(mounted);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_quotes() {
+        assert_eq!(
+            command(Path::new(r"C:\My Games\SteamFS.exe")).unwrap(),
+            r#""C:\My Games\SteamFS.exe" --tray"#
+        );
+        assert!(command(Path::new("relative.exe")).is_err());
+    }
+    #[test]
+    fn repeated_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Instance::acquire(dir.path(), false).unwrap().unwrap();
+        assert!(Instance::acquire(dir.path(), true).unwrap().is_none());
+        assert!(!first.signal.exists());
+        assert!(Instance::acquire(dir.path(), false).unwrap().is_none());
+        assert!(first.signal.exists());
+        drop(first);
+        assert!(Instance::acquire(dir.path(), true).unwrap().is_some());
+    }
+}

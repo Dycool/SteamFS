@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use steamwire::{
-    Config, Error, SteamClient,
+    Config, EMsg, EResult, Error, SteamClient,
     cdn::{CdnClient, ChunkData, DepotManifest, Server},
     handlers::{apps::PicsRequest, auth::AuthSessionDetails, user::LogOnDetails},
     protos::steam::{CPlayerGetOwnedGamesRequest, CPlayerGetOwnedGamesResponse},
@@ -59,11 +59,89 @@ fn credentials(path: &std::path::Path) -> Result<(String, Zeroizing<String>)> {
     Ok((take("Account")?, Zeroizing::new(take("Token")?)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    SignedOut,
+    Offline,
+}
+impl SessionEnd {
+    fn from_result(code: EResult) -> Self {
+        match code {
+            EResult::Invalid
+            | EResult::Fail
+            | EResult::NoConnection
+            | EResult::Timeout
+            | EResult::Busy
+            | EResult::ConnectFailed
+            | EResult::RemoteDisconnect
+            | EResult::RateLimitExceeded
+            | EResult::AccountLoginDeniedThrottle
+            | EResult::TryAnotherCM
+            | EResult::ServiceUnavailable => Self::Offline,
+            _ => Self::SignedOut,
+        }
+    }
+    fn from_event(event: steamwire::Event) -> Option<Self> {
+        use steamwire::{Event, protos::steam::CMsgClientLoggedOff};
+        match event {
+            Event::Message(p) if p.emsg == EMsg::ClientLoggedOff => {
+                let code = p
+                    .decode::<CMsgClientLoggedOff>()
+                    .map_or(EResult::Invalid, |m| EResult(m.eresult()));
+                Some(Self::from_result(code))
+            }
+            Event::Disconnected { .. } => Some(Self::Offline),
+            _ => None,
+        }
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SignedOut => "Steam ended this session. Sign in again to continue.",
+            Self::Offline => "Lost the Steam connection. Check your network and mount again.",
+        }
+    }
+}
+pub type Status = tokio::sync::watch::Receiver<Option<SessionEnd>>;
+
+// A logoff often arrives just before a socket disconnect. Preserve the first reason.
+async fn monitor(
+    mut events: steamwire::Events,
+    signal: tokio::sync::watch::Sender<Option<SessionEnd>>,
+) {
+    while let Some(event) = events.recv().await {
+        if let Some(reason) = SessionEnd::from_event(event) {
+            signal.send_replace(Some(reason));
+            return;
+        }
+    }
+    signal.send_replace(Some(SessionEnd::Offline));
+}
+
+pub(crate) async fn while_signed_in<T>(
+    status: &Status,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut watch = status.clone();
+    if let Some(reason) = *watch.borrow() {
+        bail!(reason.message())
+    }
+    tokio::select! {
+        biased;
+        _ = watch.changed() => bail!(watch.borrow().unwrap_or(SessionEnd::Offline).message()),
+        result=operation=>result
+    }
+}
+
 pub struct Session {
+    pub status: Status,
     client: SteamClient,
     pub profile: String,
 }
 impl Session {
+    pub fn connected(&self) -> bool {
+        self.status.borrow().is_none() && self.client.is_logged_on() && self.client.is_connected()
+    }
+
     pub async fn connect(method: SignIn, events: Option<&crate::gui::Reporter>) -> Result<Self> {
         // reqwest's provider-free rustls configuration needs a process provider.
         #[allow(deprecated)]
@@ -82,8 +160,9 @@ impl Session {
             None
         };
         let remember = method == SignIn::Remember;
-        let (client, mut callbacks) = SteamClient::connect(Config::default()).await?;
-        tokio::spawn(async move { while callbacks.recv().await.is_some() {} });
+        let (client, callbacks) = SteamClient::connect(Config::default()).await?;
+        let (signal, status) = tokio::sync::watch::channel(None);
+        tokio::spawn(monitor(callbacks, signal));
         let (username, token) = if let Some(auth) = remembered {
             auth
         } else {
@@ -121,7 +200,7 @@ impl Session {
             })
             .await
             .map_err(|e| {
-                if method == SignIn::Saved && matches!(e, Error::Steam(_)) {
+                if method == SignIn::Saved && matches!(e, Error::Steam(code) if SessionEnd::from_result(code)==SessionEnd::SignedOut) {
                     renew();
                     anyhow::Error::from(e)
                         .context("Steam rejected the saved login. Sign in again to mount.")
@@ -146,6 +225,7 @@ impl Session {
         Ok(Self {
             client,
             profile: id.to_string(),
+            status,
         })
     }
 
@@ -174,6 +254,9 @@ impl Session {
     }
 
     pub async fn load(&self, app: u32, only: Option<u32>) -> Result<Content> {
+        while_signed_in(&self.status, self.load_content(app, only)).await
+    }
+    async fn load_content(&self, app: u32, only: Option<u32>) -> Result<Content> {
         let metadata = async {
             let tokens = self.client.pics_get_access_tokens(&[app], &[]).await?;
             let access_token = tokens
@@ -270,6 +353,7 @@ impl Session {
                         .await?;
                     ensure!(code != 0, "Manifest access denied");
                     let depot = Arc::new(Depot {
+                        status: self.status.clone(),
                         client,
                         id,
                         app,
@@ -322,6 +406,7 @@ fn base(d: &KeyValue) -> bool {
         && d["depotfromapp"].as_u32().unwrap_or_default() == 0
 }
 pub struct Depot {
+    status: Status,
     client: SteamClient,
     app: u32,
     pub id: u32,
@@ -434,7 +519,7 @@ impl Depot {
         use sha1::{Digest, Sha1};
         let started = Instant::now();
         let lane = self.routes.lock().select(self.servers.len());
-        let result = self.download(c, lane).await;
+        let result = while_signed_in(&self.status, self.download(c, lane)).await;
         let network = started.elapsed();
         self.routes
             .lock()
@@ -453,6 +538,7 @@ impl Depot {
             Ok::<_, anyhow::Error>(bytes)
         })
         .await??;
+        ensure!(self.status.borrow().is_none(), "Steam session ended");
         Ok((bytes, network, start.elapsed()))
     }
     async fn download(&self, c: &ChunkData, lane: usize) -> Result<Vec<u8>> {
@@ -477,5 +563,73 @@ impl Depot {
             }
         }
         bail!("Chunk fetch failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn steam_logoff_packet_requests_fresh_login() {
+        use steamwire::{Event, Packet, ProtoMsg, protos::steam::CMsgClientLoggedOff};
+        let msg = ProtoMsg::new(
+            EMsg::ClientLoggedOff,
+            CMsgClientLoggedOff {
+                eresult: Some(EResult::Revoked.0),
+            },
+        );
+        let packet = Packet::parse(msg.encode().into()).unwrap();
+        assert_eq!(
+            SessionEnd::from_event(Event::Message(packet)),
+            Some(SessionEnd::SignedOut)
+        );
+        assert_eq!(
+            SessionEnd::from_event(Event::Disconnected {
+                user_initiated: false
+            }),
+            Some(SessionEnd::Offline)
+        );
+        assert_eq!(SessionEnd::from_event(Event::Lagged(1)), None);
+    }
+    #[test]
+    fn lost_network_is_not_revocation() {
+        for e in [
+            EResult::Revoked,
+            EResult::Expired,
+            EResult::AccessDenied,
+            EResult::LoggedInElsewhere,
+            EResult::CachedCredentialInvalid,
+            EResult::LogonSessionReplaced,
+        ] {
+            assert_eq!(SessionEnd::from_result(e), SessionEnd::SignedOut);
+        }
+        for e in [
+            EResult::NoConnection,
+            EResult::Timeout,
+            EResult::RateLimitExceeded,
+            EResult::ServiceUnavailable,
+            EResult::TryAnotherCM,
+        ] {
+            assert_eq!(SessionEnd::from_result(e), SessionEnd::Offline);
+        }
+    }
+    #[tokio::test]
+    async fn logoff_cancels_pending_and_future_downloads() {
+        let (signal, status) = tokio::sync::watch::channel(None);
+        let work = while_signed_in(&status, async {
+            signal.send_replace(Some(SessionEnd::SignedOut));
+            std::future::pending::<Result<()>>().await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), work)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            while_signed_in::<()>(&status, async { panic!("download after logout") })
+                .await
+                .is_err()
+        );
     }
 }

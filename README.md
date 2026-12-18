@@ -13,20 +13,31 @@
 - ⚡ **Parallel reads** — fetch SteamPipe chunks on demand and predict upcoming reads in RAM.
 - 📊 **Live dashboard** — see transfer speed, memory, prediction hits, latency and errors.
 - 💾 **Local writes** — persist changes made in game folders without copying entire remote files.
-- 🔐 **Steam Guard** — sign in by QR code and mount your account's library in one step.
+- 🔐 **Steam Guard** — sign in by QR code, then mount your library when you want to play.
+- 🖥️ **Windows tray** — close the dashboard while your drive stays mounted.
 
 ## 🚀 Quick start
 
 1. Download the **SteamFS-windows-x64** artifact from a successful [Windows build](https://github.com/Dycool/SteamFS/actions/workflows/build.yml). GitHub requires sign-in for Actions downloads. Tagged previews appear under [Releases](https://github.com/Dycool/SteamFS/releases). Extract the ZIP into a writable folder.
 2. Run **SteamFS.exe**. If prompted, install [WinFsp](https://winfsp.dev/rel/) and click **Check again**. SteamFS checks for the registered driver and copies the installed x64 runtime next to the executable on first mount.
-3. Choose a free drive letter, RAM ceiling and read predictor. Click **Sign in & mount**. Scan the private QR code with Steam Guard and approve the SteamFS sign-in. Future mounts use **Mount library**. Select **Sign in again on mount** to renew a login.
-4. Open **Library** and search by title or App ID. Select a game to check its manifests and any restricted depots. Selecting a game does not pre-download its files. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
-5. You can also use **Open in Explorer** to launch a compatible executable inside `S:\Title [AppID]\Files\`. The separate **Play via Steam** shortcut sends the ID to the desktop Steam client. Steam can choose an installed copy or prompt to install. SteamFS does not register games as installed.
-6. Close games and open files before selecting **Unmount drive**. SteamFS waits for the process it started directly. A launcher may exit before the game it starts, so close those games separately. The temporary reader window is released. Local writes survive.
+3. Click **Sign in with Steam**. Scan the private QR code with Steam Guard and approve the SteamFS sign-in. Signing in leaves the drive unmounted.
+4. Choose a free drive letter, RAM ceiling and read predictor. Click **Mount library**. Future mounts use your saved login.
+5. Open **Library** and search by title or App ID. Select a game to check its manifests and any restricted depots. Selecting a game does not pre-download its files. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
+6. You can also use **Open in Explorer** to launch a compatible executable inside `S:\Title [AppID]\Files\`. The separate **Play via Steam** shortcut sends the ID to the desktop Steam client. Steam can choose an installed copy or prompt to install. SteamFS does not register games as installed.
+7. Close games and open files before selecting **Unmount drive**. SteamFS waits for the process it started directly. A launcher may exit before the game it starts, so close those games separately. The temporary reader window is released. Local writes survive.
+
+### Windows tray
+
+Close the dashboard with **X** to keep SteamFS and the mounted drive running. Click the tray icon or launch SteamFS again to reopen the dashboard. Right-click the icon for drive status, sign-in, mounting, the game library, Explorer and **Quit SteamFS**. Quitting with a mounted drive asks you to confirm unmounting. If the tray is unavailable, keep the dashboard open.
+
+- **Minimize to tray** makes the minimize button hide the window too. By default it minimizes to the taskbar.
+- **Start with Windows** is off by default. It runs `SteamFS.exe --tray` at Windows sign-in for the current user, without signing in to Steam or mounting a drive. Turn it off before moving or deleting the executable.
 
 ### Steam account
 
 All mounts require Steam authentication. If Steam rejects the saved login, SteamFS stops and offers a new sign-in. Steam determines which depots an account may read. Games with missing depots can still be incomplete. Existing local changes remain in their original profile folders.
+
+If you revoke SteamFS access in Steam, SteamFS detects it when Steam reports the logout or rejects the next sign-in. It stops fetching game data and asks you to **Sign in again**. An open game may fail to read files. Close it so SteamFS can finish unmounting. SteamFS keeps existing local writes. After a temporary connection loss, try **Mount library** again once you are back online.
 
 A saved login belongs to the Windows user and persists independently of the Steam desktop account. SteamFS protects its own account name and refresh token with Windows DPAPI in `%LOCALAPPDATA%\SteamFS\session.bin`. Programs running as that user may be able to decrypt it. **Forget** removes the local session. Revoke access separately in Steam if needed. SteamFS does not import the desktop client's login tokens.
 

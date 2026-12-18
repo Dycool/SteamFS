@@ -17,12 +17,15 @@ use std::{
 };
 
 mod library;
+mod tray;
 use library::Library;
+use tray::{Action, Tray};
 pub type Reporter = mpsc::Sender<Event>;
 pub enum Event {
     Code(qrcode::QrCode),
-    SignedIn,
+    Authenticated(Box<crate::Connection>),
     Renew,
+    SessionEnded(steam::SessionEnd),
     Mounted(Vec<(u32, String)>, std::sync::Weak<crate::volume::Volume>),
     Sample(Stats, Duration),
     Done(Result<()>),
@@ -31,7 +34,7 @@ pub struct Control {
     pub events: Reporter,
     pub stop: Arc<AtomicBool>,
     pub cap: usize,
-    pub sign_in: bool,
+    pub connection: Option<crate::Connection>,
     pub mode: Mode,
 }
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
@@ -56,7 +59,10 @@ fn hint(s: impl Into<String>) -> RichText {
     RichText::new(s).size(13.).color(FADE)
 }
 
-pub fn run() -> Result<()> {
+pub fn run(quiet: bool) -> Result<()> {
+    let Some(instance) = tray::Instance::acquire(&steam::home()?, quiet)? else {
+        return Ok(());
+    };
     let viewport = ViewportBuilder::default()
         .with_inner_size([956., 684.])
         .with_min_inner_size([895., 660.])
@@ -71,7 +77,18 @@ pub fn run() -> Result<()> {
             viewport,
             ..Default::default()
         },
-        Box::new(|cc| Ok(Box::new(Desktop::new(&cc.egui_ctx)))),
+        Box::new(move |cc| {
+            let mut app = Desktop::new(&cc.egui_ctx);
+            match Tray::new(&cc.egui_ctx, instance) {
+                Ok(tray) => {
+                    app.tray = Some(tray);
+                    app.hidden = quiet;
+                    app.initial_hide = quiet;
+                }
+                Err(e) => app.error = format!("Tray unavailable. Keep this window open. {e}"),
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -85,6 +102,10 @@ enum Phase {
     Stopping,
 }
 struct Desktop {
+    tray: Option<Tray>,
+    hidden: bool,
+    initial_hide: bool,
+    exiting: bool,
     logo: TextureHandle,
     qr: Option<TextureHandle>,
     phase: Phase,
@@ -92,6 +113,7 @@ struct Desktop {
     stop: Arc<AtomicBool>,
     saved: bool,
     renew: bool,
+    connection: Option<crate::Connection>,
     drive: char,
     cap: usize,
     mode: Mode,
@@ -149,7 +171,7 @@ impl Desktop {
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
         visuals.selection.bg_fill = Color32::from_rgb(27, 85, 110);
         ctx.set_visuals(visuals);
-        ctx.style_mut(|style| {
+        ctx.global_style_mut(|style| {
             style.spacing.item_spacing = vec2(9., 7.);
             style.spacing.button_padding = vec2(12., 8.);
             style
@@ -166,12 +188,17 @@ impl Desktop {
         );
         Self {
             logo,
+            tray: None,
+            hidden: false,
+            initial_hide: false,
+            exiting: false,
             qr: None,
             phase: Phase::Idle,
             rx: None,
             stop: Default::default(),
             saved: steam::session_path().is_ok_and(|p| p.is_file()),
             renew: false,
+            connection: None,
             drive: 'S',
             cap: 8192,
             mode: Mode::NextChunk,
@@ -188,12 +215,14 @@ impl Desktop {
             forget: false,
         }
     }
-    fn start(&mut self) {
-        if self.phase != Phase::Idle {
+    fn start(&mut self, sign_in: bool) {
+        if self.phase != Phase::Idle || (!sign_in && (!self.saved || self.renew || !self.driver)) {
             return;
         }
-        let sign_in = !self.saved || self.renew;
+        self.about = false;
+        self.forget = false;
         self.phase = if sign_in {
+            self.connection = None;
             Phase::Signing
         } else {
             Phase::Mounting
@@ -207,10 +236,14 @@ impl Desktop {
             events: events.clone(),
             stop: self.stop.clone(),
             cap: self.cap,
-            sign_in,
+            connection: self.connection.take(),
             mode: self.mode,
         };
-        let args = vec!["library".into(), format!("{}:", self.drive)];
+        let args = if sign_in {
+            vec!["login".into()]
+        } else {
+            vec!["library".into(), format!("{}:", self.drive)]
+        };
         self.stats = Stats::default();
         self.speed.clear();
         self.uptime = Duration::ZERO;
@@ -230,13 +263,24 @@ impl Desktop {
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(Event::Renew) => self.renew = true,
-                Ok(Event::SignedIn) => {
+                Ok(Event::SessionEnded(reason)) => {
+                    self.renew = reason == steam::SessionEnd::SignedOut;
+                    self.error = format!(
+                        "{} Close any running game so the drive can detach.",
+                        reason.message()
+                    );
+                    self.phase = Phase::Stopping;
+                    if self.confirm {
+                        self.quit = false;
+                        self.confirm = false;
+                    }
+                    self.show(ctx);
+                }
+                Ok(Event::Authenticated(conn)) => {
+                    self.connection = Some(*conn);
                     self.qr = None;
                     self.saved = true;
                     self.renew = false;
-                    if self.phase != Phase::Stopping {
-                        self.phase = Phase::Mounting;
-                    }
                 }
                 Ok(Event::Mounted(games, view)) => {
                     self.games = games.len();
@@ -272,17 +316,17 @@ impl Desktop {
                     }
                     self.qr = Some(ctx.load_texture(
                         "Steam Guard",
-                        ColorImage {
-                            size: [width, width],
-                            pixels,
-                        },
+                        ColorImage::new([width, width], pixels),
                         TextureOptions::NEAREST,
                     ));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 result => {
                     match result {
-                        Ok(Event::Done(Err(e))) => self.error = e.to_string(),
+                        Ok(Event::Done(Err(e))) => {
+                            self.error = e.to_string();
+                            self.show(ctx);
+                        }
                         Err(_) => {
                             self.error =
                                 "Background worker stopped. Check the drive before retrying.".into()
@@ -300,7 +344,7 @@ impl Desktop {
                     self.library = Library::default();
                     self.uptime = Duration::ZERO;
                     if self.quit {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        self.finish(ctx);
                     }
                 }
             }
@@ -311,15 +355,30 @@ impl Desktop {
         ui.label(title("Steam account", 18.));
         let idle = self.phase == Phase::Idle;
         ui.add_enabled_ui(idle, |ui| {
-            if self.saved {
-                ui.horizontal(|ui|{
-                    ui.label(hint(if self.phase==Phase::Mounted{"Signed in to Steam"}else{"Saved login"}));
-                    if ui.button("Forget").clicked(){self.forget=true;}
-                });
-                ui.checkbox(&mut self.renew,"Sign in again on mount");
-            }else{
-                ui.label(hint("Sign in with Steam Guard to mount your library. Your login will be saved on this PC."));
-            }
+            ui.label(hint(if self.renew {
+                "Sign in again to continue"
+            } else if self.phase == Phase::Mounted || self.connection.is_some() {
+                "Connected to Steam"
+            } else if self.saved {
+                "Login saved on this PC"
+            } else {
+                "Sign in with Steam Guard first"
+            }));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if self.saved {
+                        "Sign in again"
+                    } else {
+                        "Sign in with Steam"
+                    })
+                    .clicked()
+                {
+                    self.start(true)
+                }
+                if self.saved && ui.button("Forget").clicked() {
+                    self.forget = true;
+                }
+            });
             ui.add_space(5.);
             ui.separator();
             ui.add_space(4.);
@@ -364,7 +423,6 @@ impl Desktop {
         });
         ui.add_space(7.);
         let action = match self.phase {
-            Phase::Idle if !self.saved || self.renew => "Sign in & mount",
             Phase::Idle => "Mount library",
             Phase::Mounted => "Unmount drive",
             Phase::Stopping => "Stopping…",
@@ -372,7 +430,9 @@ impl Desktop {
         };
         if ui
             .add_enabled(
-                self.phase != Phase::Stopping && !self.library.busy() && (self.driver || !idle),
+                self.phase != Phase::Stopping
+                    && !self.library.busy()
+                    && (!idle || self.driver && self.saved && !self.renew),
                 Button::new(title(action, 16.).color(INK))
                     .fill(if self.phase == Phase::Mounted {
                         WARN
@@ -385,7 +445,7 @@ impl Desktop {
             .clicked()
         {
             match self.phase {
-                Phase::Idle => self.start(),
+                Phase::Idle => self.start(false),
                 Phase::Mounted => self.confirm = true,
                 _ => self.cancel(),
             }
@@ -396,12 +456,8 @@ impl Desktop {
                 Button::new("Open in Explorer").min_size(vec2(242., 35.)),
             )
             .clicked()
-            && Command::new("explorer.exe")
-                .arg(format!("{}:\\", self.drive))
-                .spawn()
-                .is_err()
         {
-            self.error = "Could not open Explorer.".into()
+            self.open_drive()
         }
     }
     fn graph(&self, ui: &mut Ui) {
@@ -554,37 +610,159 @@ fn label(m: Mode) -> &'static str {
     }
 }
 impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.draw(ctx)
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.tick(ctx)
+    }
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.draw(ui)
     }
 }
 impl Desktop {
-    fn draw(&mut self, ctx: &Context) {
+    fn finish(&mut self, ctx: &Context) {
+        self.exiting = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+    fn show(&mut self, ctx: &Context) {
+        self.hidden = false;
+        self.initial_hide = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+    fn hide(&mut self, ctx: &Context) {
+        self.hidden = true;
+        self.confirm = false;
+        self.forget = false;
+        self.about = false;
+        if self.phase != Phase::Stopping {
+            self.quit = false;
+        }
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+    fn action(&mut self, ctx: &Context, action: Action) {
+        match action {
+            Action::Show => self.show(ctx),
+            Action::Hide => self.hide(ctx),
+            Action::Library if self.phase == Phase::Mounted => {
+                self.library.visible = true;
+                self.show(ctx);
+            }
+            Action::Drive if self.phase == Phase::Mounted => self.open_drive(),
+            Action::Login if self.phase == Phase::Idle => {
+                self.show(ctx);
+                self.start(true);
+            }
+            Action::Mount if self.phase == Phase::Idle => self.start(false),
+            Action::Unmount | Action::Exit => {
+                if self.library.busy() {
+                    self.error =
+                        "Close the game or wait for the pending operation before exiting.".into();
+                    self.show(ctx);
+                    return;
+                }
+                self.about = false;
+                self.forget = false;
+                self.quit = action == Action::Exit;
+                match self.phase {
+                    Phase::Idle if self.quit => self.finish(ctx),
+                    Phase::Mounted => {
+                        self.show(ctx);
+                        self.confirm = true;
+                    }
+                    Phase::Mounting | Phase::Signing if self.quit => self.cancel(),
+                    _ => {}
+                }
+            }
+            Action::Startup | Action::Minimize => {
+                if let Some(t) = &self.tray
+                    && let Err(e) = t.setting(action)
+                {
+                    self.error = format!("{e:#}");
+                    self.show(ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn open_drive(&mut self) {
+        if Command::new("explorer.exe")
+            .arg(format!("{}:\\", self.drive))
+            .spawn()
+            .is_err()
+        {
+            self.error = "Could not open Explorer.".into()
+        }
+    }
+    fn tick(&mut self, ctx: &Context) {
         self.poll(ctx);
         self.library.poll();
+        if self.exiting {
+            return;
+        }
+        if let Some(reason) = self
+            .connection
+            .as_ref()
+            .and_then(|c| *c.session.status.borrow())
+        {
+            self.connection = None;
+            self.renew = reason == steam::SessionEnd::SignedOut;
+            self.error = reason.message().to_string();
+            if self.renew {
+                self.show(ctx);
+            }
+        }
+        if self.tray.is_some() {
+            if self.initial_hide {
+                self.initial_hide = false;
+                self.hide(ctx);
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.hide(ctx);
+            } else if !self.hidden
+                && self.tray.as_ref().is_some_and(|t| t.minimize.is_checked())
+                && ctx.input(|i| i.viewport().minimized == Some(true))
+            {
+                self.hide(ctx);
+            }
+            if self.tray.as_mut().is_some_and(|t| t.instance.reopen()) {
+                self.show(ctx);
+            }
+            while let Some(action) = self.tray.as_ref().and_then(Tray::next) {
+                self.action(ctx, action);
+            }
+            if let Some(mut tray) = self.tray.take() {
+                tray.sync(self);
+                self.tray = Some(tray);
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if self.hidden || self.exiting {
+                return;
+            }
+        } else if self.phase != Phase::Idle && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.action(ctx, Action::Exit);
+        }
         if self.phase != Phase::Idle {
             ctx.request_repaint_after(Duration::from_millis(if self.phase == Phase::Mounted {
                 500
             } else {
                 150
             }));
-            if ctx.input(|i| i.viewport().close_requested()) {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if self.library.busy() {
-                    self.error =
-                        "Close the game or wait for the pending operation before exiting.".into();
-                } else if self.phase == Phase::Mounted {
-                    self.quit = true;
-                    self.confirm = true
-                } else {
-                    self.quit = true;
-                    self.cancel()
-                }
-            }
         }
+    }
+    fn draw(&mut self, root: &mut Ui) {
+        if self.hidden || self.exiting {
+            return;
+        }
+        let ctx = &root.ctx().clone();
         CentralPanel::default()
             .frame(Frame::new().fill(INK).inner_margin(22))
-            .show(ctx, |ui| {
+            .show_inside(root, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.image((self.logo.id(), vec2(48., 48.)));
@@ -598,6 +776,9 @@ impl Desktop {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("About").clicked() {
                                 self.about = true;
+                            }
+                            if self.tray.is_some() && ui.button("Hide to tray").clicked() {
+                                self.hide(ctx);
                             }
                             let status = match self.phase {
                                 Phase::Idle => "Not mounted",
@@ -726,6 +907,8 @@ impl Desktop {
                 ui.set_width(320.);
                 ui.heading(if self.forget {
                     "Forget saved login?"
+                } else if self.quit {
+                    "Unmount and quit SteamFS?"
                 } else {
                     "Unmount this drive?"
                 });
@@ -752,6 +935,7 @@ impl Desktop {
                             self.forget = false;
                             match crate::run(vec!["logout".into()], None) {
                                 Ok(()) => {
+                                    self.connection = None;
                                     self.saved = false;
                                     self.renew = false;
                                 }
@@ -782,12 +966,71 @@ mod tests {
             .unwrap();
         d.poll(&ctx);
         assert!(d.renew && d.phase == Phase::Idle && d.rx.is_none());
+        d.start(false);
+        assert!(d.phase == Phase::Idle && d.rx.is_none());
+    }
+    #[test]
+    fn hidden_mount_survives_close_and_handles_revocation() {
+        let ctx = Context::default();
+        for reason in [steam::SessionEnd::SignedOut, steam::SessionEnd::Offline] {
+            let mut d = Desktop::new(&ctx);
+            let (tx, rx) = mpsc::channel();
+            d.phase = Phase::Mounted;
+            d.rx = Some(rx);
+            d.action(&ctx, Action::Hide);
+            assert!(d.hidden && !d.stop.load(Ordering::Relaxed) && d.phase == Phase::Mounted);
+            tx.send(Event::SessionEnded(reason)).unwrap();
+            d.poll(&ctx);
+            assert!(!d.hidden && d.phase == Phase::Stopping && !d.exiting);
+            assert!(!d.stop.load(Ordering::Relaxed));
+            tx.send(Event::Done(Err(anyhow::anyhow!(reason.message()))))
+                .unwrap();
+            d.poll(&ctx);
+            assert!(d.phase == Phase::Idle && d.rx.is_none());
+            assert_eq!(d.renew, reason == steam::SessionEnd::SignedOut);
+            assert_eq!(d.error, reason.message());
+        }
+    }
+    #[test]
+    fn tray_quit_waits_for_unmount() {
+        let ctx = Context::default();
+        let mut d = Desktop::new(&ctx);
+        d.phase = Phase::Mounted;
+        d.action(&ctx, Action::Exit);
+        assert!(d.confirm && d.quit && !d.exiting);
+        d.cancel();
+        assert!(d.stop.load(Ordering::Relaxed) && !d.exiting);
         let (tx, rx) = mpsc::channel();
         d.rx = Some(rx);
-        d.phase = Phase::Signing;
-        tx.send(Event::SignedIn).unwrap();
+        tx.send(Event::Done(Ok(()))).unwrap();
         d.poll(&ctx);
-        assert!(!d.renew && d.phase == Phase::Mounting && d.saved);
+        assert!(d.exiting);
+    }
+    #[test]
+    #[ignore = "requires an interactive Windows notification area"]
+    fn native_tray_close_and_reopen() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let instance = tray::Instance::acquire(dir.path(), false).unwrap().unwrap();
+        let mut d = Desktop::new(&ctx);
+        d.tray = Some(Tray::new(&ctx, instance).unwrap());
+        d.phase = Phase::Mounted;
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        let output = ctx.run_ui(input, |ui| d.tick(ui.ctx()));
+        let cmds = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(
+            cmds.contains(&ViewportCommand::CancelClose)
+                && cmds.contains(&ViewportCommand::Visible(false))
+        );
+        assert!(d.hidden && !d.stop.load(Ordering::Relaxed));
+        d.action(&ctx, Action::Show);
+        assert!(!d.hidden && d.phase == Phase::Mounted);
     }
     #[test]
     fn dashboard_fits_window() {
@@ -801,7 +1044,10 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(956., 684.))),
                     ..Default::default()
                 };
-                let output = ctx.run(input, |ctx| desktop.draw(ctx));
+                let output = ctx.run_ui(input, |ui| {
+                    desktop.tick(ui.ctx());
+                    desktop.draw(ui)
+                });
                 let mut labels = std::collections::BTreeMap::new();
                 for shape in output.shapes {
                     if let Shape::Text(t) = shape.shape {
@@ -809,12 +1055,13 @@ mod tests {
                     }
                 }
                 assert_eq!(labels.contains_key("Download WinFsp"), !driver);
+                assert!(labels.contains_key(if saved {
+                    "Sign in again"
+                } else {
+                    "Sign in with Steam"
+                }));
                 if let (Some(mount), Some(header), Some(chart)) = (
-                    labels.get(if saved {
-                        "Mount library"
-                    } else {
-                        "Sign in & mount"
-                    }),
+                    labels.get("Mount library"),
                     labels.get("Steam account"),
                     labels.get("Download activity"),
                 ) {

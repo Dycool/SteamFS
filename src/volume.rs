@@ -348,6 +348,7 @@ impl Volume {
         self.ensure_loaded(root)
     }
     pub fn validate_launch(&self, dir: &str, exe: &str) -> anyhow::Result<()> {
+        ensure!(self.session.connected(), "Steam session ended");
         let details = self.inspect(dir)?;
         ensure!(
             details.executables.iter().any(|e| e == exe),
@@ -562,6 +563,10 @@ impl FileSystemContext for Drive {
             let span = &mut out[(a - offset) as usize..(b - offset) as usize];
             let count = (b.min(r.base).saturating_sub(a)) as usize;
             if count > 0 {
+                // Fully local ranges can still be read while a game finishes saving.
+                if self.session.status.borrow().is_some() {
+                    return Err(STATUS_NETWORK_SESSION_EXPIRED.into());
+                }
                 self.runtime
                     .block_on(self.reader.read(
                         f.asset.as_ref().ok_or(STATUS_IO_DEVICE_ERROR)?,
@@ -569,6 +574,9 @@ impl FileSystemContext for Drive {
                         &mut span[..count],
                     ))
                     .map_err(io)?;
+                if self.session.status.borrow().is_some() {
+                    return Err(STATUS_NETWORK_SESSION_EXPIRED.into());
+                }
             }
             span[count..].fill(0);
             Ok(())

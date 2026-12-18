@@ -30,8 +30,8 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
 }
 pub fn start(desktop: bool) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if desktop && args.is_empty() {
-        return gui::run();
+    if desktop && (args.is_empty() || args == ["--tray"]) {
+        return gui::run(!args.is_empty());
     }
     run(args, None)
 }
@@ -58,7 +58,15 @@ async fn cancelled(stop: &std::sync::atomic::AtomicBool) {
     }
 }
 
-fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
+// The dashboard can hold a fresh Steam session between separate sign-in
+// and mount actions. Dropping it disconnects Steam before dropping Tokio.
+struct Connection {
+    session: Arc<Session>,
+    runtime: tokio::runtime::Runtime,
+}
+
+fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
+    let connected = control.as_mut().and_then(|c| c.connection.take());
     let events = control.as_ref().map(|c| &c.events);
     let stop = control.as_ref().map(|c| c.stop.clone()).unwrap_or_default();
     let qr = args.last().is_some_and(|s| s == "--qr");
@@ -77,20 +85,34 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         }
         return Ok(());
     }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(16)
-        .enable_all()
-        .build()?;
+    let (rt, connected) = if let Some(Connection { session, runtime }) = connected {
+        (runtime, Some(session))
+    } else {
+        (
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(16)
+                .enable_all()
+                .build()?,
+            None,
+        )
+    };
     if args == ["login"] {
-        rt.block_on(async {
+        let session=rt.block_on(async{
             tokio::select! {
-                result=Session::connect(SignIn::Remember,events)=>{result?;},
-                _=cancelled(&stop)=>return Ok(()),
+                result=Session::connect(SignIn::Remember,events)=>result.map(Some),
+                _=cancelled(&stop)=>Ok(None),
                 _=tokio::time::sleep(Duration::from_secs(180))=>bail!("Sign-in timed out. Try again.")
             }
-            Ok::<_,anyhow::Error>(())
         })?;
-        println!("Saved SteamFS login.");
+        if let Some(session) = session {
+            if let Some(tx) = events {
+                let _ = tx.send(gui::Event::Authenticated(Box::new(Connection {
+                    session: Arc::new(session),
+                    runtime: rt,
+                })));
+            }
+            println!("Saved SteamFS login.");
+        }
         return Ok(());
     }
     let (app, depot, drive) = match args.as_slice() {
@@ -134,22 +156,25 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
     let check = args[0].starts_with("check");
     let writable = depot.is_none() && !check;
     println!("Rust SteamFS {mode:?}, RAM ceiling {cap} MiB, {transfers} slots");
-    let method = if control.as_ref().is_some_and(|c| c.sign_in) {
-        SignIn::Remember
-    } else if qr {
-        SignIn::Once
-    } else {
-        SignIn::Saved
-    };
+    let method = if qr { SignIn::Once } else { SignIn::Saved };
     let setup = async {
-        let session = Arc::new(Session::connect(method, events).await?);
-        if let Some(tx) = events {
-            let _ = tx.send(gui::Event::SignedIn);
-        }
+        let session = match connected {
+            Some(session) => session,
+            None => Arc::new(Session::connect(method, events).await?),
+        };
         let games = match app {
             Some(id) if depot.is_none() => vec![(id, String::from("App"))],
             Some(_) => vec![],
-            None => session.games().await?,
+            None => {
+                let catalog = steam::while_signed_in(&session.status, session.games()).await;
+                if let Some(reason) = *session.status.borrow() {
+                    if let Some(tx) = events {
+                        let _ = tx.send(gui::Event::SessionEnded(reason));
+                    }
+                    bail!(reason.message());
+                }
+                catalog?
+            }
         };
         Ok::<_, anyhow::Error>((session, games))
     };
@@ -179,6 +204,7 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         let _guard = rt.enter();
         Reader::new(mode, cap, transfers)
     };
+    let status = session.status.clone();
     let catalog = events.map(|_| games.clone());
     let fs = Arc::new(Volume::library(
         rt.handle().clone(),
@@ -235,7 +261,21 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         if let Some(tx) = events {
             let _ = tx.send(gui::Event::Mounted(catalog.unwrap_or_default(), view));
         }
+        let mut ended = false;
         while !stop.load(Ordering::Relaxed) {
+            if let Some(reason) = *status.borrow() {
+                if !ended {
+                    ended = true;
+                    eprintln!("{}", reason.message());
+                    if let Some(tx) = events {
+                        let _ = tx.send(gui::Event::SessionEnded(reason));
+                    }
+                }
+                if let Ok(mut state) = closing.try_lock() {
+                    *state = true;
+                    bail!(reason.message());
+                }
+            }
             if let Some(tx) = events {
                 if tick % 4 == 0
                     && tx
