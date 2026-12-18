@@ -16,10 +16,14 @@ use std::{
     time::Duration,
 };
 
+mod library;
+use library::Library;
 pub type Reporter = mpsc::Sender<Event>;
 pub enum Event {
     Code(qrcode::QrCode),
-    Mounted(usize),
+    SignedIn,
+    Renew,
+    Mounted(Vec<(u32, String)>, std::sync::Weak<crate::volume::Volume>),
     Sample(Stats, Duration),
     Done(Result<()>),
 }
@@ -27,6 +31,7 @@ pub struct Control {
     pub events: Reporter,
     pub stop: Arc<AtomicBool>,
     pub cap: usize,
+    pub sign_in: bool,
     pub mode: Mode,
 }
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
@@ -86,7 +91,7 @@ struct Desktop {
     rx: Option<mpsc::Receiver<Event>>,
     stop: Arc<AtomicBool>,
     saved: bool,
-    public: bool,
+    renew: bool,
     drive: char,
     cap: usize,
     mode: Mode,
@@ -96,6 +101,7 @@ struct Desktop {
     driver: bool,
     about: bool,
     games: usize,
+    library: Library,
     error: String,
     confirm: bool,
     quit: bool,
@@ -165,7 +171,7 @@ impl Desktop {
             rx: None,
             stop: Default::default(),
             saved: steam::session_path().is_ok_and(|p| p.is_file()),
-            public: false,
+            renew: false,
             drive: 'S',
             cap: 8192,
             mode: Mode::NextChunk,
@@ -175,17 +181,19 @@ impl Desktop {
             driver: crate::driver::installed().is_some(),
             about: false,
             games: 0,
+            library: Library::default(),
             error: String::new(),
             confirm: false,
             quit: false,
             forget: false,
         }
     }
-    fn start(&mut self, login: bool) {
+    fn start(&mut self) {
         if self.phase != Phase::Idle {
             return;
         }
-        self.phase = if login {
+        let sign_in = !self.saved || self.renew;
+        self.phase = if sign_in {
             Phase::Signing
         } else {
             Phase::Mounting
@@ -199,22 +207,14 @@ impl Desktop {
             events: events.clone(),
             stop: self.stop.clone(),
             cap: self.cap,
+            sign_in,
             mode: self.mode,
         };
-        let mut args = if login {
-            vec!["login".to_owned()]
-        } else {
-            vec!["library".into(), format!("{}:", self.drive)]
-        };
-        if !login {
-            self.stats = Stats::default();
-            self.speed.clear();
-            self.uptime = Duration::ZERO;
-            self.games = 0;
-            if self.public {
-                args.push("--anonymous".into());
-            }
-        }
+        let args = vec!["library".into(), format!("{}:", self.drive)];
+        self.stats = Stats::default();
+        self.speed.clear();
+        self.uptime = Duration::ZERO;
+        self.games = 0;
         std::thread::spawn(move || {
             let result = crate::run(args, Some(control));
             let _ = events.send(Event::Done(result));
@@ -229,8 +229,18 @@ impl Desktop {
     fn poll(&mut self, ctx: &Context) {
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
-                Ok(Event::Mounted(count)) => {
-                    self.games = count;
+                Ok(Event::Renew) => self.renew = true,
+                Ok(Event::SignedIn) => {
+                    self.qr = None;
+                    self.saved = true;
+                    self.renew = false;
+                    if self.phase != Phase::Stopping {
+                        self.phase = Phase::Mounting;
+                    }
+                }
+                Ok(Event::Mounted(games, view)) => {
+                    self.games = games.len();
+                    self.library = Library::new(self.drive, games, view);
                     if self.phase != Phase::Stopping {
                         self.phase = Phase::Mounted;
                     }
@@ -271,14 +281,14 @@ impl Desktop {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 result => {
-                    if self.phase == Phase::Signing && matches!(result, Ok(Event::Done(Ok(())))) {
-                        self.public = false;
+                    match result {
+                        Ok(Event::Done(Err(e))) => self.error = e.to_string(),
+                        Err(_) => {
+                            self.error =
+                                "Background worker stopped. Check the drive before retrying.".into()
+                        }
+                        _ => {}
                     }
-                    match result{
-                    Ok(Event::Done(Err(e)))=>self.error=e.to_string(),
-                    Err(_)=>self.error="The background worker stopped unexpectedly. Check the drive before retrying.".into(),
-                    _=>{}
-                }
                     self.phase = Phase::Idle;
                     self.qr = None;
                     self.rx = None;
@@ -287,6 +297,7 @@ impl Desktop {
                     self.stats = Stats::default();
                     self.speed.clear();
                     self.games = 0;
+                    self.library = Library::default();
                     self.uptime = Duration::ZERO;
                     if self.quit {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -300,33 +311,14 @@ impl Desktop {
         ui.label(title("Steam account", 18.));
         let idle = self.phase == Phase::Idle;
         ui.add_enabled_ui(idle, |ui| {
-            ui.label(hint(if self.saved {
-                "Login saved on this PC"
-            } else {
-                "Steam is signed out"
-            }));
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if self.saved {
-                        "Sign in again"
-                    } else {
-                        "Sign in with Steam"
-                    })
-                    .clicked()
-                {
-                    self.start(true)
-                }
-                if self.saved && ui.button("Forget").clicked() {
-                    self.forget = true;
-                }
-            });
             if self.saved {
-                ui.checkbox(&mut self.public, "Use Steam without signing in");
-            }
-            if !self.saved || self.public {
-                ui.label(hint(
-                    "Only public game files are available. Some games may be incomplete.",
-                ));
+                ui.horizontal(|ui|{
+                    ui.label(hint(if self.phase==Phase::Mounted{"Signed in to Steam"}else{"Saved login"}));
+                    if ui.button("Forget").clicked(){self.forget=true;}
+                });
+                ui.checkbox(&mut self.renew,"Sign in again on mount");
+            }else{
+                ui.label(hint("Sign in with Steam Guard to mount your library. Your login will be saved on this PC."));
             }
             ui.add_space(5.);
             ui.separator();
@@ -372,6 +364,7 @@ impl Desktop {
         });
         ui.add_space(7.);
         let action = match self.phase {
+            Phase::Idle if !self.saved || self.renew => "Sign in & mount",
             Phase::Idle => "Mount library",
             Phase::Mounted => "Unmount drive",
             Phase::Stopping => "Stopping…",
@@ -379,7 +372,7 @@ impl Desktop {
         };
         if ui
             .add_enabled(
-                self.phase != Phase::Stopping && (self.driver || !idle),
+                self.phase != Phase::Stopping && !self.library.busy() && (self.driver || !idle),
                 Button::new(title(action, 16.).color(INK))
                     .fill(if self.phase == Phase::Mounted {
                         WARN
@@ -392,7 +385,7 @@ impl Desktop {
             .clicked()
         {
             match self.phase {
-                Phase::Idle => self.start(false),
+                Phase::Idle => self.start(),
                 Phase::Mounted => self.confirm = true,
                 _ => self.cancel(),
             }
@@ -568,6 +561,7 @@ impl eframe::App for Desktop {
 impl Desktop {
     fn draw(&mut self, ctx: &Context) {
         self.poll(ctx);
+        self.library.poll();
         if self.phase != Phase::Idle {
             ctx.request_repaint_after(Duration::from_millis(if self.phase == Phase::Mounted {
                 500
@@ -576,10 +570,14 @@ impl Desktop {
             }));
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.quit = true;
-                if self.phase == Phase::Mounted {
+                if self.library.busy() {
+                    self.error =
+                        "Close the game or wait for the pending operation before exiting.".into();
+                } else if self.phase == Phase::Mounted {
+                    self.quit = true;
                     self.confirm = true
                 } else {
+                    self.quit = true;
                     self.cancel()
                 }
             }
@@ -628,7 +626,20 @@ impl Desktop {
                             }
                         });
                     });
-                    ui.add_space(13.);
+                    if self.phase == Phase::Mounted {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.library.visible, false, "Activity");
+                            ui.selectable_value(
+                                &mut self.library.visible,
+                                true,
+                                format!("Library  ·  {}", self.games),
+                            );
+                            if self.library.busy() {
+                                ui.label(hint(self.library.status()));
+                            }
+                        });
+                    }
+                    ui.add_space(8.);
                     if !self.driver {
                         Frame::new()
                             .fill(Color32::from_rgb(59, 42, 38))
@@ -658,7 +669,13 @@ impl Desktop {
                             card().show(ui, |ui| self.controls(ui));
                         });
                         ui.add_space(4.);
-                        ui.vertical(|ui| self.dashboard(ui));
+                        ui.vertical(|ui| {
+                            if self.phase == Phase::Mounted && self.library.visible {
+                                self.library.show(ui);
+                            } else {
+                                self.dashboard(ui)
+                            }
+                        });
                     });
                 });
             });
@@ -736,7 +753,7 @@ impl Desktop {
                             match crate::run(vec!["logout".into()], None) {
                                 Ok(()) => {
                                     self.saved = false;
-                                    self.public = false;
+                                    self.renew = false;
                                 }
                                 Err(e) => self.error = e.to_string(),
                             }
@@ -752,6 +769,26 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renew_login_without_fallback() {
+        let ctx = Context::default();
+        let mut d = Desktop::new(&ctx);
+        let (tx, rx) = mpsc::channel();
+        d.rx = Some(rx);
+        d.saved = true;
+        d.phase = Phase::Mounting;
+        tx.send(Event::Renew).unwrap();
+        tx.send(Event::Done(Err(anyhow::anyhow!("login rejected"))))
+            .unwrap();
+        d.poll(&ctx);
+        assert!(d.renew && d.phase == Phase::Idle && d.rx.is_none());
+        let (tx, rx) = mpsc::channel();
+        d.rx = Some(rx);
+        d.phase = Phase::Signing;
+        tx.send(Event::SignedIn).unwrap();
+        d.poll(&ctx);
+        assert!(!d.renew && d.phase == Phase::Mounting && d.saved);
+    }
     #[test]
     fn dashboard_fits_window() {
         let ctx = Context::default();
@@ -773,7 +810,11 @@ mod tests {
                 }
                 assert_eq!(labels.contains_key("Download WinFsp"), !driver);
                 if let (Some(mount), Some(header), Some(chart)) = (
-                    labels.get("Mount library"),
+                    labels.get(if saved {
+                        "Mount library"
+                    } else {
+                        "Sign in & mount"
+                    }),
                     labels.get("Steam account"),
                     labels.get("Download activity"),
                 ) {

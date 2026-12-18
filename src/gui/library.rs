@@ -1,0 +1,305 @@
+use super::{CYAN, INK, MINT, WARN, card, hint, title};
+use crate::volume::{Details, Volume, folder};
+use eframe::egui::*;
+use std::{
+    path::PathBuf,
+    process::{Child, Command},
+    sync::{Arc, Weak, mpsc},
+};
+
+struct Game {
+    name: String,
+    id: u32,
+    directory: String,
+    search: String,
+}
+impl Game {
+    fn new((id, name): (u32, String)) -> Self {
+        Self {
+            directory: folder(id, &name),
+            search: format!("{} {id}", name.to_lowercase()),
+            id,
+            name,
+        }
+    }
+    fn files(&self, drive: char) -> PathBuf {
+        PathBuf::from(format!(r"{drive}:\{}\Files", self.directory))
+    }
+}
+struct Running {
+    child: Child,
+    _lease: tokio::sync::OwnedMutexGuard<bool>,
+}
+enum Reply {
+    Inspected(Arc<Details>),
+    Launched(Running),
+}
+#[derive(Default)]
+pub(super) struct Library {
+    pub visible: bool,
+    drive: char,
+    volume: Weak<Volume>,
+    games: Vec<Game>,
+    search: String,
+    selected: Option<usize>,
+    details: Option<Arc<Details>>,
+    error: String,
+    work: Option<mpsc::Receiver<anyhow::Result<Reply>>>,
+    child: Option<Running>,
+    launching: bool,
+}
+impl Library {
+    pub fn new(drive: char, games: Vec<(u32, String)>, volume: Weak<Volume>) -> Self {
+        let mut games: Vec<_> = games.into_iter().map(Game::new).collect();
+        games.sort_by(|a, b| a.search.cmp(&b.search));
+        Self {
+            drive,
+            volume,
+            games,
+            ..Default::default()
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.child.is_some() || self.work.is_some()
+    }
+    pub fn status(&self) -> &'static str {
+        if self.child.is_some() {
+            "Game running"
+        } else if self.launching {
+            "Starting game…"
+        } else {
+            "Reading game manifests…"
+        }
+    }
+    fn request(&mut self, idx: usize, exe: Option<String>) {
+        if self.busy() {
+            return;
+        }
+        self.launching = exe.is_some();
+        let game = &self.games[idx];
+        self.selected = Some(idx);
+        self.error.clear();
+        if !self.launching {
+            self.details = None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.work = Some(rx);
+        let volume = self.volume.clone();
+        let root = game.files(self.drive);
+        let dir = game.directory.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<Reply> {
+                let fs = volume
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("Drive is no longer mounted"))?;
+                let lease = fs
+                    .closing
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| anyhow::anyhow!("Drive is busy"))?;
+                anyhow::ensure!(!*lease, "Drive is unmounting");
+                let Some(exe) = exe else {
+                    return Ok(Reply::Inspected(fs.inspect(&dir)?));
+                };
+                // Never pass Steam launch strings to a shell. Only a path previously
+                // matched to an original manifest entry may be launched.
+                fs.validate_launch(&dir, &exe)?;
+                let target = root.join(exe);
+                let child = Command::new(&target)
+                    .current_dir(target.parent().unwrap_or(&root))
+                    .spawn()?;
+                Ok(Reply::Launched(Running {
+                    child,
+                    _lease: lease,
+                }))
+            })();
+            let _ = tx.send(result);
+        });
+    }
+    pub fn poll(&mut self) {
+        if let Some(rx) = &self.work {
+            match rx.try_recv() {
+                Ok(Ok(Reply::Inspected(details))) => self.details = Some(details),
+                Ok(Ok(Reply::Launched(child))) => self.child = Some(child),
+                Ok(Err(err)) => self.error = err.to_string(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = "Game lookup stopped unexpectedly.".into()
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+            self.work = None;
+        }
+        if let Some(child) = &mut self.child {
+            match child.child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        self.error = format!("The game closed with {status}.");
+                    }
+                    self.child = None;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.error = format!("Could not check the game process. {e}");
+                    self.child = None;
+                }
+            }
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| self.contents(ui));
+    }
+    fn contents(&mut self, ui: &mut Ui) {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(473.);
+        if let Some(idx) = self.selected {
+            if ui
+                .add_enabled(!self.busy(), Button::new("‹   All games"))
+                .clicked()
+            {
+                self.selected = None;
+                self.error.clear();
+                self.details = None;
+                return;
+            }
+            let game = &self.games[idx];
+            ui.add_space(5.);
+            ui.label(title(&game.name, 22.));
+            ui.label(hint(format!(
+                "App {}     ·     {}",
+                game.id,
+                game.files(self.drive).display()
+            )));
+            if let Some(child) = &self.child {
+                ui.colored_label(MINT, format!("Running   ·   Process {}", child.child.id()));
+            } else if self.work.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(hint(self.status()));
+                });
+            }
+            let mut launch = None;
+            if let Some(data) = &self.details {
+                ui.separator();
+                ui.label(hint(format!(
+                    "{:.2} GiB virtual size",
+                    data.size as f64 / 1073741824.
+                )));
+                if data.restricted > 0 {
+                    ui.colored_label(
+                        WARN,
+                        format!(
+                            "Steam denied access to {} depots. This game may be incomplete.",
+                            data.restricted
+                        ),
+                    );
+                }
+                if data.executables.is_empty() {
+                    ui.label(
+                        "No unmodified Windows launch target was found. Check Files in Explorer.",
+                    );
+                } else {
+                    ui.label(hint(
+                        "Direct launch uses the mounted executable without Steam launch arguments.",
+                    ));
+                    for exe in &data.executables {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.busy(),
+                                    Button::new(
+                                        title(format!("Launch from {}:", self.drive), 15.)
+                                            .color(INK),
+                                    )
+                                    .fill(CYAN),
+                                )
+                                .clicked()
+                            {
+                                launch = Some(exe.clone());
+                            }
+                            ui.label(exe);
+                        });
+                    }
+                }
+                ui.add_space(8.);
+                if ui.button("Open game folder").clicked()
+                    && let Err(e) = Command::new("explorer.exe")
+                        .arg(game.files(self.drive))
+                        .spawn()
+                {
+                    self.error = e.to_string();
+                }
+            }
+            if !self.error.is_empty() {
+                ui.colored_label(WARN, &self.error);
+                if !self.busy() && ui.button("Retry").clicked() {
+                    self.request(idx, None);
+                }
+            }
+            if launch.is_some() {
+                self.request(idx, launch);
+            }
+            return;
+        }
+        ui.label(title("Game library", 20.));
+        ui.add(
+            TextEdit::singleline(&mut self.search)
+                .hint_text("Search by name or Steam App ID")
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(10, 8)),
+        );
+        let query = self.search.trim().to_lowercase();
+        let matches: Vec<_> = self
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.search.contains(&query))
+            .collect();
+        ui.label(hint(format!(
+            "{} games     ·     Select a game to check available files",
+            matches.len()
+        )));
+        let mut selected = None;
+        ScrollArea::vertical()
+            .id_salt("library_list")
+            .max_height(378.)
+            .show_rows(ui, 38., matches.len(), |ui, range| {
+                for n in range {
+                    let (idx, g) = matches[n];
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [ui.available_width() - 96., 36.],
+                                Button::new(title(&g.name, 15.)).truncate(),
+                            )
+                            .clicked()
+                        {
+                            selected = Some(idx);
+                        }
+                        ui.label(hint(g.id.to_string()));
+                    });
+                }
+            });
+        if let Some(idx) = selected {
+            self.request(idx, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn catalog() {
+        let lib = Library::new(
+            'T',
+            vec![(20, "Puzzle".into()), (9, "a/b: Test".into())],
+            Weak::new(),
+        );
+        assert_eq!(
+            lib.games[0].files('T'),
+            PathBuf::from(r"T:\a_b_ Test [9]\Files")
+        );
+        assert!(lib.games[1].search.contains("puzzle 20"));
+        assert!(!lib.busy());
+    }
+}

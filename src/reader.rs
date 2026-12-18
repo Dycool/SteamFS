@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -62,6 +62,10 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     items: HashMap<Vec<u8>, Entry>,
+    // Sort untouched predictions before demand, then oldest access first.
+    // The global clock makes every key unique, including simultaneous reads.
+    order: BTreeMap<(bool, u64), [u8; 20]>,
+    active: usize,
     bytes: usize,
     budget: usize,
     clock: u64,
@@ -78,28 +82,35 @@ struct Cache {
 }
 impl Cache {
     fn evict(&mut self, need: usize) -> bool {
+        self.make_space(need, false)
+    }
+    fn make_space(&mut self, need: usize, spec: bool) -> bool {
         while self.bytes + need > self.budget {
-            let Some(id) = self
-                .items
+            let victim = self
+                .order
                 .iter()
-                .filter(|(_, e)| Arc::strong_count(&e.slot) == 1)
-                .min_by_key(|(_, e)| (!e.spec, e.age))
-                .map(|(id, _)| id.clone())
-            else {
+                .take_while(|((demand, _), _)| !spec || !*demand)
+                .find(|(_, id)| Arc::strong_count(&self.items[id.as_slice()].slot) == 1)
+                .map(|(&rank, &id)| (rank, id));
+            let Some((rank, id)) = victim else {
                 return false;
             };
-            if let Some(old) = self.items.remove(&id) {
+            self.order.remove(&rank);
+            if let Some(old) = self.items.remove(id.as_slice()) {
                 self.bytes -= old.cost;
             }
         }
         true
     }
     fn reserve(&mut self, c: &ChunkData, spec: bool) -> Option<Arc<Slot>> {
+        let id: [u8; 20] = c.chunk_id.as_slice().try_into().ok()?;
         self.clock += 1;
         if let Some(entry) = self.items.get_mut(&c.chunk_id) {
             if spec {
                 return None;
             }
+            self.order.remove(&(!entry.spec, entry.age));
+            self.order.insert((true, self.clock), id);
             entry.age = self.clock;
             if entry.slot.get().is_some() {
                 self.hits += 1;
@@ -114,9 +125,11 @@ impl Cache {
             return Some(entry.slot.clone());
         }
         let cost = c.uncompressed_length as usize + 2 * c.compressed_length as usize;
-        if !self.evict(cost) {
+        if !self.make_space(cost, spec) {
             return None;
         }
+        self.order.insert((!spec, self.clock), id);
+        self.active += 1;
         let slot = Arc::new(Slot::new());
         self.items.insert(
             c.chunk_id.clone(),
@@ -202,7 +215,7 @@ impl Reader {
             errors: c.errors,
             network: c.network / c.samples.max(1),
             decode: c.decode / c.samples.max(1),
-            active: c.items.values().filter(|e| e.slot.get().is_none()).count(),
+            active: c.active,
         }
     }
     pub fn stats(&self) -> String {
@@ -228,6 +241,7 @@ impl Reader {
             .get_or_init(|| async {
                 let data = file.depot.fetch(c).await;
                 let mut cache = self.cache.lock();
+                cache.active -= 1;
                 if let Some(e) = cache.items.get_mut(&c.chunk_id) {
                     let scratch = e.cost - c.uncompressed_length as usize;
                     e.cost -= scratch;
@@ -244,6 +258,7 @@ impl Reader {
                     Err(e) => {
                         cache.errors += 1;
                         if let Some(entry) = cache.items.remove(&c.chunk_id) {
+                            cache.order.remove(&(!entry.spec, entry.age));
                             cache.bytes -= entry.cost
                         }
                         Err(e.to_string())
@@ -293,12 +308,12 @@ impl Reader {
     }
 
     fn prefetch(self: &Arc<Self>, file: &Arc<Asset>, i: usize) {
-        if self.limit.available_permits() <= 2 {
-            return;
-        }
-        let Ok(permit) = self.limit.clone().try_acquire_owned() else {
+        // Claim and release the two demand slots atomically with admission.
+        let Ok(mut slots) = self.limit.clone().try_acquire_many_owned(3) else {
             return;
         };
+        let Some(permit) = slots.split(1) else { return };
+        drop(slots);
         let Some(c) = file.file.chunks.get(i) else {
             return;
         };
@@ -407,5 +422,77 @@ impl Reader {
             result?
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn chunk(i: u32) -> ChunkData {
+        let mut chunk_id = vec![0; 20];
+        chunk_id[..4].copy_from_slice(&i.to_le_bytes());
+        ChunkData {
+            chunk_id,
+            uncompressed_length: 1,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn protected_reads_and_promotion() {
+        let mut c = Cache {
+            budget: 3,
+            ..Default::default()
+        };
+        let pinned = c.reserve(&chunk(0), false).unwrap();
+        c.reserve(&chunk(1), true).unwrap();
+        c.reserve(&chunk(2), true).unwrap();
+        c.reserve(&chunk(1), false).unwrap();
+        c.reserve(&chunk(3), false).unwrap();
+        assert_eq!(c.useful, 1);
+        assert!(c.items.contains_key(&chunk(1).chunk_id));
+        assert!(!c.items.contains_key(&chunk(2).chunk_id));
+        c.budget = 0;
+        assert!(!c.evict(0));
+        assert_eq!(c.bytes, 1);
+        drop(pinned);
+        assert!(c.evict(0));
+        assert!(c.items.is_empty());
+        assert!(c.order.is_empty());
+    }
+    #[test]
+    fn prediction_never_displaces_demand() {
+        let mut c = Cache {
+            budget: 1,
+            ..Default::default()
+        };
+        c.reserve(&chunk(1), false).unwrap();
+        assert!(c.reserve(&chunk(2), true).is_none());
+        assert_eq!(c.order.len(), 1);
+        assert!(c.items.contains_key(&chunk(1).chunk_id));
+    }
+    #[test]
+    #[ignore = "local metadata-only eviction microbenchmark"]
+    fn eviction_cost() {
+        let mut results = vec![];
+        for _ in 0..5 {
+            let mut c = Cache {
+                budget: 8192,
+                ..Default::default()
+            };
+            for i in 0..8192 {
+                c.reserve(&chunk(i), false).unwrap();
+            }
+            let start = std::time::Instant::now();
+            for i in 8192..10240 {
+                c.reserve(&chunk(i), false).unwrap();
+            }
+            results.push(start.elapsed());
+            assert_eq!(c.items.len(), 8192);
+            assert!(!c.items.contains_key(&chunk(2047).chunk_id));
+        }
+        results.sort();
+        println!(
+            "2,048 replacements at 8,192 entries, median {:?}",
+            results[2]
+        );
     }
 }

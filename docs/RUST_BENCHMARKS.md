@@ -1,6 +1,14 @@
 # Predicting first-launch reads
 
+## Current reader changes
+
+The RAM window now indexes eviction candidates by prediction status and recency. An unneeded prediction cannot displace a chunk the game requested. Two demand slots stay available when speculation is admitted. On a five-run synthetic test with 8,192 entries, the median time for 2,048 replacements fell from 205.38 ms to 0.713 ms. Run `cargo test --release --lib eviction_cost -- --ignored --nocapture`. This measures metadata operations only. It excludes payload allocation, wiping, network and decoding and does not establish a game launch improvement.
+
+Library and Explorer requests for a game's manifests now share a single lookup. Server discovery overlaps product metadata. A live CS2 inspection before account-only mounting found two Windows launch entries with no game chunk downloads. To test a logged-in account, run `cargo test --release --lib inspect_cs2_without_game_downloads -- --ignored --nocapture` after signing in.
+
 ## Real game trials
+
+The following timings predate account-only mounting. All current mounts require sign-in.
 
 Each row starts with a new SteamFS process, an empty reader, no launch profile and no advance download. CS2 ran from the virtual drive with `-novid -condebug +map de_mirage`. The clock runs from process creation through the console transition from the loading screen to the in-game state. Mount setup is excluded. The map request alone is an intermediate milestone. Windows, Steam, shader and CDN caches were left intact.
 

@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::c_void,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -74,7 +74,7 @@ fn io(e: anyhow::Error) -> FspError {
     eprintln!("Filesystem request failed: {e}");
     STATUS_IO_DEVICE_ERROR.into()
 }
-fn folder(id: u32, title: &str) -> String {
+pub(crate) fn folder(id: u32, title: &str) -> String {
     let title: String = title
         .chars()
         .take(100)
@@ -111,10 +111,50 @@ impl Item {
         Ok(())
     }
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Details {
+    pub executables: Vec<String>,
+    pub restricted: usize,
+    pub size: u64,
+}
+
+#[derive(Default)]
+struct LoadState {
+    ready: Option<Arc<Details>>,
+    failure: Option<(std::time::Instant, String)>,
+}
+impl LoadState {
+    // One metadata request per game even if the UI and Explorer race.
+    fn get(
+        &mut self,
+        load: impl FnOnce() -> anyhow::Result<Details>,
+    ) -> anyhow::Result<Arc<Details>> {
+        if let Some(details) = &self.ready {
+            return Ok(details.clone());
+        }
+        if let Some((at, message)) = &self.failure
+            && at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            anyhow::bail!("{message}")
+        }
+        match load() {
+            Ok(details) => {
+                let value = Arc::new(details);
+                self.ready = Some(value.clone());
+                self.failure = None;
+                Ok(value)
+            }
+            Err(e) => {
+                self.failure = Some((std::time::Instant::now(), e.to_string()));
+                Err(e)
+            }
+        }
+    }
+}
 struct Root {
     app: u32,
     prefix: String,
-    loaded: OnceLock<bool>,
+    loaded: parking_lot::Mutex<LoadState>,
 }
 pub struct Volume {
     runtime: Handle,
@@ -123,6 +163,9 @@ pub struct Volume {
     overlay: Option<Overlay>,
     tree: RwLock<Tree>,
     roots: HashMap<String, Root>,
+    // A GUI launch keeps this lease until the direct child exits. CLI
+    // unmount cannot detach the drive between validation and process start.
+    pub closing: Arc<tokio::sync::Mutex<bool>>,
 }
 impl Volume {
     pub fn library(
@@ -156,7 +199,7 @@ impl Volume {
                 Root {
                     app,
                     prefix,
-                    loaded: OnceLock::new(),
+                    loaded: Default::default(),
                 },
             );
         }
@@ -167,10 +210,15 @@ impl Volume {
             overlay,
             tree: RwLock::new(tree),
             roots,
+            closing: Default::default(),
         }
     }
-    pub fn load(&self, app: u32, prefix: &str, only: Option<u32>) -> anyhow::Result<()> {
-        let depots = self.runtime.block_on(self.session.load(app, only))?;
+    pub fn load(&self, app: u32, prefix: &str, only: Option<u32>) -> anyhow::Result<Details> {
+        let crate::steam::Content {
+            depots,
+            restricted,
+            executables,
+        } = self.runtime.block_on(self.session.load(app, only))?;
         let mut map = Tree::new();
         let full = |relative: &str| {
             if prefix.is_empty() {
@@ -265,7 +313,57 @@ impl Volume {
                 }
             }
         }
+        let mut details = Details {
+            restricted,
+            ..Default::default()
+        };
+        for node in map.values() {
+            let f = node.read();
+            details.size = details.size.saturating_add(f.row.size);
+        }
+        for exe in executables {
+            if clean(&exe)
+                && exe.to_ascii_lowercase().ends_with(".exe")
+                && let Some(file) = map.get(&key(&full(&exe)))
+            {
+                let f = file.read();
+                if f.asset.is_some() && !f.modified && !details.executables.contains(&f.row.path) {
+                    details.executables.push(f.row.path.clone());
+                }
+            }
+        }
         self.tree.write().extend(map);
+        Ok(details)
+    }
+    fn ensure_loaded(&self, root: &Root) -> anyhow::Result<Arc<Details>> {
+        root.loaded
+            .lock()
+            .get(|| self.load(root.app, &root.prefix, None))
+    }
+    pub fn inspect(&self, dir: &str) -> anyhow::Result<Arc<Details>> {
+        let root = self
+            .roots
+            .get(&key(dir))
+            .context("Game is no longer mounted")?;
+        self.ensure_loaded(root)
+    }
+    pub fn validate_launch(&self, dir: &str, exe: &str) -> anyhow::Result<()> {
+        let details = self.inspect(dir)?;
+        ensure!(
+            details.executables.iter().any(|e| e == exe),
+            "Unknown launch target"
+        );
+        let p = key(&format!(r"{dir}\Files\{exe}"));
+        let tree = self.tree.read();
+        let f = tree.get(&p).context("Executable was removed")?.read();
+        ensure!(
+            !f.removed
+                && !f.modified
+                && f.asset
+                    .as_ref()
+                    .is_some_and(|a| key(&a.file.file_name.replace('/', "\\")) == key(exe)),
+            "Executable changed. Inspect the game folder manually."
+        );
         Ok(())
     }
     fn resolve(&self, p: &str) -> Result<()> {
@@ -276,12 +374,7 @@ impl Volume {
         if k != key(&root.prefix) && !k.starts_with(&format!("{}\\", key(&root.prefix))) {
             return Ok(());
         }
-        if !*root
-            .loaded
-            .get_or_init(|| self.load(root.app, &root.prefix, None).map_err(io).is_ok())
-        {
-            return Err(STATUS_IO_DEVICE_ERROR.into());
-        }
+        self.ensure_loaded(root).map_err(io)?;
         Ok(())
     }
     fn lookup(&self, p: &str) -> Result<Node> {
@@ -339,7 +432,14 @@ fn has_children(map: &Tree, k: &str) -> bool {
         .is_some_and(|(p, _)| p.starts_with(&prefix))
 }
 
-impl FileSystemContext for Volume {
+pub struct Drive(pub Arc<Volume>);
+impl std::ops::Deref for Drive {
+    type Target = Volume;
+    fn deref(&self) -> &Volume {
+        &self.0
+    }
+}
+impl FileSystemContext for Drive {
     type FileContext = Node;
     fn get_security_by_name(
         &self,
@@ -507,7 +607,7 @@ impl FileSystemContext for Volume {
         if tree.contains_key(&key(&p)) {
             return Err(STATUS_OBJECT_NAME_COLLISION.into());
         }
-        let (app, rel, full) = Self::dest(&tree, &p)?;
+        let (app, rel, full) = Volume::dest(&tree, &p)?;
         let r = Row::empty(app, rel, (opts & 1) as i32);
         self.db()?.update(&r, 0, None).map_err(io)?;
         let node = item(&full, r);
@@ -628,7 +728,7 @@ impl FileSystemContext for Volume {
     fn rename(&self, n: &Node, _: &U16CStr, dest: &U16CStr, replace: bool) -> Result<()> {
         let p = path(dest)?;
         let mut tree = self.tree.write();
-        let (app, rel, full) = Self::dest(&tree, &p)?;
+        let (app, rel, full) = Volume::dest(&tree, &p)?;
         let mut f = n.write();
         f.writable()?;
         let old = key(&f.full);
@@ -657,6 +757,75 @@ impl FileSystemContext for Volume {
         tree.insert(target, n.clone());
         f.full = full;
         f.row = r;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_failure_can_recover() {
+        let mut state = LoadState::default();
+        assert!(
+            state
+                .get(|| anyhow::bail!("temporarily unavailable"))
+                .is_err()
+        );
+        assert!(state.get(|| panic!("repeated request")).is_err());
+        state.failure.as_mut().unwrap().0 -= std::time::Duration::from_secs(4);
+        let first = state.get(|| Ok(Details::default())).unwrap();
+        let second = state.get(|| panic!("already loaded")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    #[ignore = "requires a saved SteamFS login and CS2 access"]
+    fn inspect_cs2_without_game_downloads() -> anyhow::Result<()> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let session = Arc::new(rt.block_on(Session::connect(crate::steam::SignIn::Saved, None))?);
+        let reader = {
+            let _enter = rt.enter();
+            Reader::new(crate::predict::Mode::NextChunk, 32, 8)
+        };
+        let title = "Counter-Strike 2";
+        let dir = folder(730, title);
+        let volume = Volume::library(
+            rt.handle().clone(),
+            session,
+            reader.clone(),
+            vec![(730, title.into())],
+            None,
+        );
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| volume.inspect(&dir));
+            (volume.inspect(&dir), other.join().unwrap())
+        });
+        let details = a?;
+        assert!(Arc::ptr_eq(&details, &b?));
+        println!(
+            "{} restricted, {} virtual bytes, targets {:?}",
+            details.restricted, details.size, details.executables
+        );
+        let target = details
+            .executables
+            .iter()
+            .find(|p| p.to_ascii_lowercase().ends_with(r"\cs2.exe"))
+            .context("Missing CS2 launch entry")?;
+        volume.validate_launch(&dir, target)?;
+        for invalid in [
+            r"C:\local.exe",
+            r"..\evil.exe",
+            r"\\net\share\game.exe",
+            "other.exe",
+        ] {
+            assert!(volume.validate_launch(&dir, invalid).is_err());
+        }
+        let node = volume.lookup(&format!(r"{dir}\Files\{target}"))?;
+        node.write().modified = true;
+        assert!(volume.validate_launch(&dir, target).is_err());
+        let stats = reader.snapshot();
+        assert_eq!((stats.misses, stats.issued, stats.wire), (0, 0, 0));
         Ok(())
     }
 }

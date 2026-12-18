@@ -16,8 +16,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
-use steam::Session;
-use volume::Volume;
+use steam::{Session, SignIn};
+use volume::{Drive, Volume};
 use winfsp::host::{FileSystemHost, VolumeParams};
 
 fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
@@ -52,18 +52,23 @@ fn init_driver() -> Result<winfsp::FspInit> {
     Ok(winfsp::winfsp_init()?)
 }
 
+async fn cancelled(stop: &std::sync::atomic::AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
     let events = control.as_ref().map(|c| &c.events);
     let stop = control.as_ref().map(|c| c.stop.clone()).unwrap_or_default();
-    let anonymous = args.last().is_some_and(|s| s == "--anonymous");
-    if anonymous {
-        args.pop();
-    }
     let qr = args.last().is_some_and(|s| s == "--qr");
     if qr {
-        ensure!(!anonymous, "Select one authentication mode");
         args.pop();
     }
+    ensure!(
+        !args.iter().any(|arg| arg.starts_with("--")),
+        "Unknown option. Mounts require a saved SteamFS login or --qr."
+    );
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args == ["logout"] {
         let p = steam::session_path()?;
@@ -77,14 +82,14 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         .enable_all()
         .build()?;
     if args == ["login"] {
-        rt.block_on(async{
-    tokio::select!{
-        result=Session::connect(false,true,true,events)=>{result?;},
-        _=async{while !stop.load(Ordering::Relaxed){tokio::time::sleep(Duration::from_millis(150)).await}}=>{},
-        _=tokio::time::sleep(Duration::from_secs(180))=>bail!("Sign-in timed out. Try again.")
-    }
-    Ok::<_,anyhow::Error>(())
- })?;
+        rt.block_on(async {
+            tokio::select! {
+                result=Session::connect(SignIn::Remember,events)=>{result?;},
+                _=cancelled(&stop)=>return Ok(()),
+                _=tokio::time::sleep(Duration::from_secs(180))=>bail!("Sign-in timed out. Try again.")
+            }
+            Ok::<_,anyhow::Error>(())
+        })?;
         println!("Saved SteamFS login.");
         return Ok(());
     }
@@ -94,7 +99,7 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
         _ => {
             println!(
-                "SteamFS login | logout | unmount S: | library S: [--qr|--anonymous] | game <app> S: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test."
+                "SteamFS login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test."
             );
             return Ok(());
         }
@@ -129,17 +134,32 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
     let check = args[0].starts_with("check");
     let writable = depot.is_none() && !check;
     println!("Rust SteamFS {mode:?}, RAM ceiling {cap} MiB, {transfers} slots");
-    let session = Arc::new(rt.block_on(Session::connect(
-        app.is_none() && !anonymous,
-        qr,
-        false,
-        events,
-    ))?);
-    let games = match app {
-        Some(id) if depot.is_none() => vec![(id, String::from("App"))],
-        Some(_) => vec![],
-        None => rt.block_on(session.games())?,
+    let method = if control.as_ref().is_some_and(|c| c.sign_in) {
+        SignIn::Remember
+    } else if qr {
+        SignIn::Once
+    } else {
+        SignIn::Saved
     };
+    let setup = async {
+        let session = Arc::new(Session::connect(method, events).await?);
+        if let Some(tx) = events {
+            let _ = tx.send(gui::Event::SignedIn);
+        }
+        let games = match app {
+            Some(id) if depot.is_none() => vec![(id, String::from("App"))],
+            Some(_) => vec![],
+            None => session.games().await?,
+        };
+        Ok::<_, anyhow::Error>((session, games))
+    };
+    let Some((session,games))=rt.block_on(async {
+        tokio::select! {
+            result=setup=>result.map(Some),
+            _=cancelled(&stop)=>Ok(None),
+            _=tokio::time::sleep(Duration::from_secs(if method!=SignIn::Saved{210}else{90}))=>bail!("Steam took too long to respond. Retry the mount.")
+        }
+    })? else{return Ok(())};
     let count = games.len();
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -159,9 +179,18 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         let _guard = rt.enter();
         Reader::new(mode, cap, transfers)
     };
-    let fs = Volume::library(rt.handle().clone(), session, reader.clone(), games, overlay);
+    let catalog = events.map(|_| games.clone());
+    let fs = Arc::new(Volume::library(
+        rt.handle().clone(),
+        session,
+        reader.clone(),
+        games,
+        overlay,
+    ));
+    let view = Arc::downgrade(&fs);
+    let closing = fs.closing.clone();
     if let (Some(a), Some(d)) = (app, depot) {
-        fs.load(a, "", Some(d))?
+        fs.load(a, "", Some(d))?;
     }
     let mut params = VolumeParams::new();
     params
@@ -182,7 +211,7 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         .flush_and_purge_on_cleanup(true)
         .post_cleanup_when_modified_only(true)
         .irp_timeout(60000);
-    let mut host = FileSystemHost::<Volume>::new(params, fs)?;
+    let mut host = FileSystemHost::<Drive>::new(params, Drive(fs))?;
     if control.is_none() {
         let signal = stop.clone();
         ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
@@ -204,7 +233,7 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
         let mut last = start;
         let mut tick = 0;
         if let Some(tx) = events {
-            let _ = tx.send(gui::Event::Mounted(count));
+            let _ = tx.send(gui::Event::Mounted(catalog.unwrap_or_default(), view));
         }
         while !stop.load(Ordering::Relaxed) {
             if let Some(tx) = events {
@@ -217,7 +246,10 @@ fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
                 }
                 tick += 1;
             }
-            if fs::read(&flag).is_ok_and(|s| s == b"stop") {
+            if fs::read(&flag).is_ok_and(|s| s == b"stop")
+                && let Ok(mut state) = closing.try_lock()
+            {
+                *state = true;
                 break;
             }
             if last.elapsed() >= Duration::from_secs(5) {

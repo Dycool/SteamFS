@@ -36,24 +36,57 @@ fn qr(url: &str) {
     }
 }
 
+pub struct Content {
+    pub depots: Vec<(Arc<Depot>, DepotManifest)>,
+    pub executables: Vec<String>,
+    pub restricted: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    Saved,
+    Once,
+    Remember,
+}
+
+fn credentials(path: &std::path::Path) -> Result<(String, Zeroizing<String>)> {
+    let bytes = Zeroizing::new(dpapi_unprotect(&fs::read(path)?)?);
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let mut take = |key: &str| match data[key].take() {
+        serde_json::Value::String(value) if !value.is_empty() => Ok(value),
+        _ => bail!("Invalid saved login"),
+    };
+    Ok((take("Account")?, Zeroizing::new(take("Token")?)))
+}
+
 pub struct Session {
     client: SteamClient,
     pub profile: String,
 }
 impl Session {
-    pub async fn connect(
-        saved: bool,
-        scan: bool,
-        remember: bool,
-        events: Option<&crate::gui::Reporter>,
-    ) -> Result<Self> {
+    pub async fn connect(method: SignIn, events: Option<&crate::gui::Reporter>) -> Result<Self> {
         // reqwest's provider-free rustls configuration needs a process provider.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let path = session_path()?;
+        let renew = || {
+            if let Some(tx) = events {
+                let _ = tx.send(crate::gui::Event::Renew);
+            }
+        };
+        let remembered = if method == SignIn::Saved {
+            Some(credentials(&path).inspect_err(|_| renew()).context(
+                "A saved SteamFS login is required. Sign in again or run steamfs-cli login.",
+            )?)
+        } else {
+            None
+        };
+        let remember = method == SignIn::Remember;
         let (client, mut callbacks) = SteamClient::connect(Config::default()).await?;
         tokio::spawn(async move { while callbacks.recv().await.is_some() {} });
-        let auth = if scan {
+        let (username, token) = if let Some(auth) = remembered {
+            auth
+        } else {
             ensure!(
                 events.is_some() || std::io::stdout().is_terminal(),
                 "QR login requires a private terminal"
@@ -76,63 +109,47 @@ impl Session {
             };
             show(session.challenge_url());
             let tokens = session.wait(show).await?;
-            Some((tokens.account_name, Zeroizing::new(tokens.refresh_token)))
-        } else if saved && path.try_exists()? {
-            let bytes = Zeroizing::new(dpapi_unprotect(&fs::read(&path)?)?);
-            let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
-            let mut take = |key: &str| match data[key].take() {
-                serde_json::Value::String(s) if !s.is_empty() => Ok(s),
-                _ => bail!("Invalid saved session"),
-            };
-            Some((take("Account")?, Zeroizing::new(take("Token")?)))
-        } else {
-            None
+            (tokens.account_name, Zeroizing::new(tokens.refresh_token))
         };
-        let profile = if let Some((username, token)) = auth {
-            let logon = client
-                .log_on(LogOnDetails {
-                    username: username.clone(),
-                    access_token: Some(token.to_string()),
-                    login_id: Some(std::process::id()),
-                    should_remember_password: saved || remember,
-                    ..Default::default()
-                })
-                .await
-                .context("Steam login failed. Renew using steamfs login")?;
-            if remember {
-                let plain =
-                    Zeroizing::new(serde_json::to_vec(&std::collections::BTreeMap::from([
-                        ("Account", username.as_str()),
-                        ("Token", token.as_str()),
-                    ]))?);
-                fs::create_dir_all(home()?)?;
-                let mut tmp = tempfile::NamedTempFile::new_in(home()?)?;
-                tmp.write_all(&dpapi_protect(&plain)?)?;
-                tmp.as_file().sync_all()?;
-                tmp.persist(path)?;
-            }
-            logon.steam_id.as_u64().to_string()
-        } else {
-            client.log_on_anonymous().await?;
-            "anonymous".into()
-        };
-        Ok(Self { client, profile })
+        let logon = client
+            .log_on(LogOnDetails {
+                username: username.clone(),
+                access_token: Some(token.to_string()),
+                login_id: Some(std::process::id()),
+                should_remember_password: method != SignIn::Once,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| {
+                if method == SignIn::Saved && matches!(e, Error::Steam(_)) {
+                    renew();
+                    anyhow::Error::from(e)
+                        .context("Steam rejected the saved login. Sign in again to mount.")
+                } else {
+                    anyhow::Error::from(e)
+                        .context("Steam sign-in failed. Check your connection and try again.")
+                }
+            })?;
+        let id = logon.steam_id.as_u64();
+        ensure!(id != 0, "Steam did not return an account");
+        if remember {
+            let plain = Zeroizing::new(serde_json::to_vec(&std::collections::BTreeMap::from([
+                ("Account", username.as_str()),
+                ("Token", token.as_str()),
+            ]))?);
+            fs::create_dir_all(home()?)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(home()?)?;
+            tmp.write_all(&dpapi_protect(&plain)?)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path)?;
+        }
+        Ok(Self {
+            client,
+            profile: id.to_string(),
+        })
     }
 
     pub async fn games(&self) -> Result<Vec<(u32, String)>> {
-        if self.profile == "anonymous" {
-            let ids = local_ids()?;
-            let mut games = Vec::new();
-            for batch in ids.chunks(50) {
-                let req: Vec<_> = batch.iter().copied().map(PicsRequest::from).collect();
-                for (id, info) in self.client.pics_get_product_info(&req, &[]).await?.apps {
-                    if let Some(title) = info.key_values["common"]["name"].as_str() {
-                        games.push((id, title.to_owned()))
-                    }
-                }
-            }
-            return Ok(games);
-        }
         let response: CPlayerGetOwnedGamesResponse = self
             .client
             .call_service(
@@ -156,28 +173,48 @@ impl Session {
             .collect())
     }
 
-    pub async fn load(
-        &self,
-        app: u32,
-        only: Option<u32>,
-    ) -> Result<Vec<(Arc<Depot>, DepotManifest)>> {
-        let tokens = self.client.pics_get_access_tokens(&[app], &[]).await?;
-        let access_token = tokens
-            .app_access_tokens
+    pub async fn load(&self, app: u32, only: Option<u32>) -> Result<Content> {
+        let metadata = async {
+            let tokens = self.client.pics_get_access_tokens(&[app], &[]).await?;
+            let access_token = tokens
+                .app_access_tokens
+                .iter()
+                .find(|t| t.appid() == app)
+                .map_or(0, |t| t.access_token());
+            let info = self
+                .client
+                .pics_get_product_info(
+                    &[PicsRequest {
+                        id: app,
+                        access_token,
+                    }],
+                    &[],
+                )
+                .await?;
+            Ok::<_, steamwire::Error>(info)
+        };
+        // Server discovery is independent of the product info and depot keys.
+        let (info, mut servers) =
+            tokio::try_join!(metadata, self.client.get_servers_for_steam_pipe(None, None))?;
+        let appinfo = &info.apps.get(&app).context("No app info")?.key_values;
+        let depots = &appinfo["depots"];
+        let executables = appinfo["config"]["launch"]
+            .children()
             .iter()
-            .find(|t| t.appid() == app)
-            .map_or(0, |t| t.access_token());
-        let info = self
-            .client
-            .pics_get_product_info(
-                &[PicsRequest {
-                    id: app,
-                    access_token,
-                }],
-                &[],
-            )
-            .await?;
-        let depots = &info.apps.get(&app).context("No app info")?.key_values["depots"];
+            .filter(|item| {
+                item["config"]["oslist"].as_str().is_none_or(|os| {
+                    os.is_empty()
+                        || os
+                            .split(',')
+                            .any(|v| v.trim().eq_ignore_ascii_case("windows"))
+                })
+            })
+            .filter_map(|item| {
+                item["executable"]
+                    .as_str()
+                    .map(|name| name.replace('/', "\\"))
+            })
+            .collect();
         let mut jobs = Vec::new();
         for entry in depots.children() {
             let Ok(id) = entry.name.parse::<u32>() else {
@@ -194,7 +231,7 @@ impl Session {
             }
         }
         ensure!(!jobs.is_empty(), "No matching public depots");
-        let mut servers = self.client.get_servers_for_steam_pipe(None, None).await?;
+        let requested = jobs.len();
         servers.retain(|s| {
             s.is_https()
                 && matches!(s.server_type.as_str(), "CDN" | "SteamCache")
@@ -258,7 +295,11 @@ impl Session {
             }
         }
         ensure!(!result.is_empty(), "No accessible depots");
-        Ok(result)
+        Ok(Content {
+            restricted: requested - result.len(),
+            depots: result,
+            executables,
+        })
     }
 }
 impl Drop for Session {
@@ -280,44 +321,6 @@ fn base(d: &KeyValue) -> bool {
         && d["dlcappid"].as_u32().unwrap_or_default() == 0
         && d["depotfromapp"].as_u32().unwrap_or_default() == 0
 }
-fn local_ids() -> Result<Vec<u32>> {
-    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-    let steam = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Valve\Steam")?;
-    let path = PathBuf::from(steam.get_value::<String, _>("SteamPath")?);
-    let mut ids = std::collections::BTreeSet::<u32>::new();
-    if let Ok(user) = steam
-        .open_subkey("ActiveProcess")
-        .and_then(|k| k.get_value::<u32, _>("ActiveUser"))
-        && let Ok(items) = fs::read_dir(
-            path.join("userdata")
-                .join(user.to_string())
-                .join("config/librarycache"),
-        )
-    {
-        for e in items.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|s| s == "json")
-                && let Some(n) = p.file_stem().and_then(|s| s.to_str()?.parse::<u32>().ok())
-            {
-                ids.insert(n);
-            }
-        }
-    }
-    if let Ok(v) = KeyValue::load_text(path.join("steamapps/libraryfolders.vdf")) {
-        for folder in v.children() {
-            for app in folder["apps"].children() {
-                if let Ok(id) = app.name.parse::<u32>() {
-                    ids.insert(id);
-                }
-            }
-        }
-    }
-    Ok(ids
-        .into_iter()
-        .filter(|&i| i > 0 && i < i32::MAX as u32)
-        .collect())
-}
-
 pub struct Depot {
     client: SteamClient,
     app: u32,
