@@ -107,11 +107,28 @@ SteamFS keeps an SQLite database in `%LOCALAPPDATA%\SteamFS\overlays\<SteamID>\c
 3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. SteamKit2 processes each complete chunk, checking decompressed length and Adler-32. Reads stop at EOF.
 4. Up to 16 parallel transfers share a decoded buffer budget including active downloads. Every three seconds SteamFS checks available physical memory plus the buffers it can reclaim. It targets 80% of the amount above 4 GiB, bounded between 32 MiB and 8 GiB. It allocates buffers on demand, preferentially evicts unused predictions and cuts the target further when Windows reports under 2 GiB available. Active requests can finish as the budget shrinks. Eviction and unmount clear the buffers. SteamFS writes no downloaded asset cache to disk.
 
-Sequential reads can request up to ten following chunks. Reads of executables, DLLs and VPK indexes also get short read-ahead. For Windows games, SteamFS parses executable imports and looks up nearby DLLs in the same manifest directory. This is a hint, since an executable cannot predict every dynamic load or map selection. CS2 also has a specific VPK index reader for HUD icons. Opening an executable for icon extraction can trigger these reads.
+### Parallel reads
+
+The default reader learns from live requests without using game names, executable formats or saved history. It recognizes scans and repeating byte strides, resolves predictions against actual manifest boundaries, and shortens its window after a seek. Demand misses go to the front of the scheduler. When the game asks for a prediction in progress, SteamFS shares the transfer. Queued predictions can be promoted or dropped. Speculation leaves up to two transfer slots available for demand.
+
+The initial limit is 12 simultaneous transfers. The scheduler samples completion rate and transfer time including decoding under load, then adjusts up to 16. Errors and low memory reduce the limit. The RAM accounting includes a scratch estimate for encrypted and decrypted input alongside in-flight decoded data.
+
+Set these optional process environment variables before starting SteamFS. Remount to change them.
+
+| Variable | Values |
+| --- | --- |
+| `STEAMFS_READ_MODE` | `Demand` disables reader speculation and profiles. `Fixed` looks four chunks ahead on sequential reads. `Sequential` adapts its distance. `Adaptive` adds strides and is the default. `Correlated` also tries up to three recurring transitions across files in the current mount. `Legacy` selects the older scan rules, executable imports and CS2 icon hints. |
+| `STEAMFS_TRANSFERS` | Set a fixed limit from 2 to 16 to disable automatic adjustment. |
+| `STEAMFS_RAM_MIB` | Set a ceiling from 32 to 8192 MiB. The reader can shrink further under memory pressure. |
+| `STEAMFS_WINDOWS_CACHE` | Set to `0` to compare against the original Windows I/O path. |
+
+SteamFS enables [WinFsp cached reads](https://github.com/winfsp/winfsp/blob/master/src/sys/create.c) so Windows can overlap reads to a single file. Writable mounts use this path only with the supported WinFsp 2.2 x64 ABI. New files, write handles and overlay files bypass the Windows cache through the [per-handle DisableCache flag](https://github.com/winfsp/winfsp/blob/master/inc/winfsp/fsctl.h). A previously opened read handle can trigger a whole-page flush on truncation. SteamFS skips a redundant writeback only when it can verify the entire range against current local edits, zero extensions and resident base bytes. Otherwise Windows-supplied bytes are persisted for correctness. This comparison never downloads additional data.
 
 That buffer bound covers only SteamFS's mount reader. The manifest, file tree, runtime, SteamKit's pooled buffers, decompression workspace and Windows file cache also use memory. The diagnostic check uses a separate reference chunk. [Windows caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching), paging, memory mapping and other processes can cause additional I/O. There is no guarantee of zero physical disk writes.
 
 The mount reports cumulative counters every five seconds. CDN payload includes successful prefetches. Distinct requested size counts the compressed length of each requested manifest chunk once, including startup metadata reads. Repeat size counts successful re-downloads. Fetch time sums overlapping transfers, so it can exceed elapsed time. All counters reset on remount.
+
+Read, demand queue and transfer p50/p95/p99 times are approximate upper bucket edges in milliseconds. Queue wait covers new demand transfers and queued promotions up to admission. Read time starts inside the reader, excluding earlier Windows waits. A useful prediction includes cases where a demand joined a speculative download before it finished. Unused bytes include completed predictions still awaiting use and wasted predictions already evicted. See [parallel benchmarks](docs/PARALLEL_READS.md) for application-side timings.
 
 ## Measured results
 
@@ -185,9 +202,11 @@ All 96 reads, the 24 standard checks and 831 archived HUD/UI icon ranges matched
 ```powershell
 dotnet run --project tests
 dotnet run --project tests -- S:
+dotnet run -c Release --project tests -- bench
+dotnet run -c Release --project tests -- parallel T:
 ```
 
-The first command exercises synthetic chunk maps, EOF, an 8 GiB seek, error cleanup, coalescing, memory limits and executable import parsing. The second also mounts temporary test volumes, checks write rejection, runs the local Windows `cmd.exe` through the drive with a fixed exit code and verifies edits after remount. Neither test contacts Steam.
+The first command exercises synthetic chunk maps, EOF, an 8 GiB seek, error cleanup, coalescing, prediction, memory limits and executable import parsing. The second also mounts temporary test volumes, checks write rejection, runs the local Windows `cmd.exe` through the drive with a fixed exit code and verifies edits after remount. The last two measure dependent and concurrent requests with local data. None of these commands contacts Steam.
 
 ## Scope and next steps
 

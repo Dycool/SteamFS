@@ -4,6 +4,12 @@ using SteamFS;
 using SteamKit2;
 using static SteamKit2.DepotManifest;
 
+if (args is ["bench"] or ["bench", _] or ["parallel", _])
+{
+    await ReaderBench.Run(args.ElementAtOrDefault(1), args[0] == "parallel");
+    return;
+}
+
 if (args is ["cs2", ..])
 {
     try { await Cs2Comparison.RunAsync(args); }
@@ -131,6 +137,59 @@ gate.SetResult();
 await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(5));
 Assert(downloads == 3, "Duplicate in-flight download");
 Console.WriteLine("PASS coalescing and concurrency bound");
+
+// Only one speculative slot at depth three. A later real read must bypass
+// queued predictions and a seek should withdraw the rest, never that reader.
+var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var touched = new System.Collections.Concurrent.ConcurrentDictionary<ulong, int>();
+var small = new DepotFile(new FileData { TotalSize = 1024,
+    Chunks = Enumerable.Range(0, 64).Select(i => Chunk((ulong)i * 16, 16)).ToList() });
+using (var scheduled = ChunkReader.Streaming(async (c, data) =>
+{
+    touched.AddOrUpdate(c.Offset, 1, (_, old) => old + 1);
+    if (c.Offset == 32) await release.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    return await Fill(c, data);
+}, new(ReadMode.Fixed, 32, 3)))
+{
+    await Check(scheduled, small, 0, 1);
+    await Check(scheduled, small, 16, 1);
+    await Check(scheduled, small, 80, 1).WaitAsync(TimeSpan.FromSeconds(2));
+    Assert(scheduled.Metrics.Promotions == 1 && scheduled.Metrics.Canceled == 2, "Prediction promotion or cancellation");
+    var pendingRead = Check(scheduled, small, 32, 1);
+    await Check(scheduled, small, 900, 1).WaitAsync(TimeSpan.FromSeconds(2));
+    release.SetResult();
+    await pendingRead;
+    Assert(touched[32] == 1 && !touched.ContainsKey(48) && !touched.ContainsKey(64), "Duplicate or stale download");
+}
+Console.WriteLine("PASS queued and in-flight promotion, reserved capacity, seek cancellation");
+
+var unequal = new DepotFile(new FileData { TotalSize = 1024, Chunks =
+    [Chunk(0, 30), Chunk(30, 66), Chunk(96, 95), Chunk(191, 55), Chunk(246, 21), Chunk(267, 757)] });
+var strideTarget = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using (var strided = ChunkReader.Streaming((c, data) =>
+{
+    if (c.Offset == 246) strideTarget.TrySetResult();
+    return Fill(c, data);
+}, new(ReadMode.Adaptive)))
+{
+    foreach (var pos in new ulong[] { 0, 64, 128, 192 }) await Check(strided, unequal, pos, 4);
+    await strideTarget.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    await Check(strided, unequal, 256, 20);
+}
+Console.WriteLine("PASS byte strides across unequal chunks");
+var transitions = new Transitions();
+var origin = new Transitions.Key(small, 3);
+var successor = new Transitions.Key(unequal, 5);
+transitions.Observe(origin);
+transitions.Observe(successor);
+Assert(!transitions.TryNext(origin, out _), "Single observation triggered speculation");
+transitions.Observe(origin);
+transitions.Observe(successor);
+Assert(transitions.TryNext(origin, out var nextPart) && nextPart == successor, "Cross-file correlation");
+transitions.Observe(origin);
+transitions.Observe(new(small, 9));
+Assert(!transitions.TryNext(origin, out _), "Misprediction retained confidence");
+Console.WriteLine("PASS transient cross-file correlation and misprediction");
 
 var buffers = new List<byte[]>();
 var window = ChunkReader.Streaming((chunk, data) =>
@@ -279,7 +338,7 @@ static void TestChanges(string drive)
     for (int pass = 0; pass < 2; pass++)
     {
         using var store = new Overlay(db);
-        using var reader = new ChunkReader();
+        using var reader = ChunkReader.Streaming(Fill);
         var tree = VolumeTree.Library([game], _ => Task.FromResult<List<MountedDepot>>([new(manifest, Fill)]), store);
         using var host = new FileSystemHost(new DepotVolume(tree, reader));
         Assert(host.Mount(drive, null, false, 0) >= 0, "Mount failed");
@@ -297,7 +356,10 @@ static void TestChanges(string drive)
                 File.Move(root + @"cfg\replacement", root + @"cfg\OTHER", true);
                 File.WriteAllText(root + "gone", "delete");
                 File.Delete(root + "gone");
-                using var output = File.OpenWrite(root + "base.bin");
+                using var original = File.Open(root + "base.bin", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                byte[] before = new byte[17];
+                Assert(RandomAccess.Read(original.SafeFileHandle, before, 0) == 17 && before[6] == 6, "Clean read");
+                using var output = File.Open(root + "base.bin", FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
                 output.Position = 5;
                 output.Write([41, 42, 43]);
                 output.Position = 6;
@@ -305,6 +367,8 @@ static void TestChanges(string drive)
                 output.SetLength(10);
                 output.SetLength(12);
                 output.Flush(true);
+                Assert(RandomAccess.Read(original.SafeFileHandle, before, 0) == 12 && before[6] == 80 &&
+                    before[11] == 0, "Stale cached handle after write and truncate");
             }
             Assert(File.ReadAllText(root + @"cfg\save") == "new!", "Save replace");
             Assert(File.ReadAllText(root + @"cfg\other") == "second", "Case-insensitive save replace");

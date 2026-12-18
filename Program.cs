@@ -77,10 +77,14 @@ if (Directory.GetLogicalDrives().Contains(root, StringComparer.OrdinalIgnoreCase
 
 try
 {
+    var policy = ReadPolicy.EnvironmentSettings();
+    if (learn && policy.Mode == ReadMode.Demand)
+        throw new ArgumentException("Demand mode excludes --profiles and --prepare.");
     using var session = new SteamSession();
     var saved = library && !qr ? SessionStore.Current.Load() : null;
     await session.ConnectAsync(qr, saved);
-    using var reader = ChunkReader.Streaming();
+    using var reader = ChunkReader.Streaming(settings: policy);
+    Console.WriteLine($"Read policy: {policy.Mode}, up to {policy.RamMiB} MiB, transfers {policy.Transfers?.ToString() ?? "auto"}.");
     var profiles = learn ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SteamFS", "profiles", session.Profile) : null;
     using var changes = library || args[0] == "game" ? new Overlay(Path.Combine(

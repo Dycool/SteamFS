@@ -144,6 +144,33 @@ internal sealed partial class VolumeTree
         }
     }
 
+    // Caller holds the tree lock. Compare local edits, untouched manifest
+    // ranges and zero extensions separately. Unknown data must still be written.
+    internal bool AlreadyStored(Entry e, ChunkReader reader, ulong offset, byte[] data)
+    {
+        if (e.File == null || entries.GetValueOrDefault(e.Path) != e) return false;
+        long start = checked((long)offset), end = checked(start + data.Length);
+        long cursor = start;
+        bool GapMatches(long until)
+        {
+            int n = (int)(until - cursor);
+            int original = (int)Math.Clamp((long)e.BaseLength - cursor, 0, n);
+            var gap = data.AsSpan((int)(cursor - start), n);
+            return !gap[original..].ContainsAnyExcept((byte)0) &&
+                (original == 0 || reader.MatchesCached(e.File, (ulong)cursor, gap[..original]));
+        }
+        foreach (var (pos, stored) in Changes!.Ranges(AppId, Relative(e.Path), start, end))
+        {
+            if (pos > cursor && !GapMatches(pos)) return false;
+            cursor = Math.Max(cursor, pos);
+            int n = (int)(Math.Min(end, pos + stored.Length) - cursor);
+            if (!data.AsSpan((int)(cursor - start), n).SequenceEqual(stored.AsSpan((int)(cursor - pos), n)))
+                return false;
+            cursor += n;
+        }
+        return GapMatches(end);
+    }
+
     internal uint ReadChanged(Entry e, ChunkReader reader, IntPtr buffer, ulong offset, uint length)
     {
         long start = checked((long)offset);

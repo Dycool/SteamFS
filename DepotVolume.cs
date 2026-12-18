@@ -14,6 +14,7 @@ internal sealed partial class DepotVolume : FileSystemBase
     private readonly ChunkReader reader;
     private readonly byte[] security;
     private readonly byte[] writableSecurity;
+    private bool cachedReads;
 
     public DepotVolume(VolumeTree tree, ChunkReader reader)
     {
@@ -41,7 +42,15 @@ internal sealed partial class DepotVolume : FileSystemBase
         fs.CasePreservedNames = true;
         fs.UnicodeOnDisk = true;
         fs.PersistentAcls = true;
-        fs.FileInfoTimeout = tree.Writable ? 1000u : 10000u;
+        cachedReads = (!tree.Writable || HandleCache.Supported) &&
+            Environment.GetEnvironmentVariable("STEAMFS_WINDOWS_CACHE") != "0";
+        // WinFsp allows the Cache Manager to overlap reads to one file when
+        // FileInfoTimeout is infinite. Bypass it for writes and overlay files.
+        fs.FileInfoTimeout = cachedReads ? uint.MaxValue : tree.Writable ? 1000u : 10000u;
+        fs.DirInfoTimeout = 1000;
+        fs.VolumeInfoTimeout = 1000;
+        fs.FlushAndPurgeOnCleanup = cachedReads;
+        Console.WriteLine($"Windows read caching: {(cachedReads ? "enabled" : "disabled")}.");
         fs.VolumeCreationTime = tree.Root.Info.CreationTime;
         fs.FileSystemName = "SteamFS";
         return STATUS_SUCCESS;
@@ -86,6 +95,8 @@ internal sealed partial class DepotVolume : FileSystemBase
         const FileSystemRights writes = FileSystemRights.Write | FileSystemRights.Delete |
             FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
         if ((access & (uint)writes) != 0 && !Writable(entry)) return STATUS_MEDIA_WRITE_PROTECTED;
+        if (cachedReads && tree.Writable && (entry.Modified || (access & (uint)writes) != 0))
+            HandleCache.Disable();
         node = entry;
         normalized = entry.Path;
         info = entry.Info;

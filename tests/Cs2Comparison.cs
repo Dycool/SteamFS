@@ -54,7 +54,7 @@ internal static class Cs2Comparison
                 Compare(local, root, path, file, samples);
                 if (path.EndsWith("de_dust2.vpk"))
                 {
-                    RandomTest(local, root, path, file);
+                    await RandomTest(local, root, path, file);
                     StreamTest(local, root, path);
                 }
             }
@@ -96,15 +96,19 @@ internal static class Cs2Comparison
         Console.WriteLine($"PASS {icons.Count} CS2 archived HUD/UI icon ranges, {total} bytes.");
     }
 
-    private static void RandomTest(string local, string root, string path, DepotFile file)
+    private static async Task RandomTest(string local, string root, string path, DepotFile file)
     {
         using var disk = Open(Path.Combine(local, path));
         // A synchronous Windows handle serializes even explicit-offset reads.
         using var remote = new FileStream(Path.Combine(root, path), FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.RandomAccess | FileOptions.Asynchronous);
+        // Fetch handles once. Re-entering FileStream.SafeFileHandle flushes
+        // stream state and can introduce waits unrelated to RandomAccess.
+        var handle = remote.SafeFileHandle;
+        var reference = disk.SafeFileHandle;
         var rng = new Random(730);
         var chunks = file.Chunks.Where(c => c.UncompressedLength >= 65536)
-            .OrderBy(_ => rng.Next()).Take(64).ToArray();
+            .OrderBy(_ => rng.Next()).Take(96).ToArray();
         foreach (var (name, depth, start) in new[] { ("serial", 1, 0), ("parallel", 12, 32), ("repeat", 1, 32) })
         {
             double[] ms = new double[32];
@@ -114,14 +118,41 @@ internal static class Cs2Comparison
                 var chunk = chunks[start + i];
                 long offset = (long)chunk.Offset + (name == "repeat" ? 32768 : 16384);
                 byte[] a = new byte[4096], b = new byte[4096];
-                if (RandomAccess.Read(disk.SafeFileHandle, a, offset) != a.Length) throw new EndOfStreamException();
+                if (RandomAccess.Read(reference, a, offset) != a.Length) throw new EndOfStreamException();
                 long t = Stopwatch.GetTimestamp();
-                int n = RandomAccess.Read(remote.SafeFileHandle, b, offset);
+                int n = RandomAccess.Read(handle, b, offset);
                 ms[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
                 if (n != a.Length || !a.AsSpan().SequenceEqual(b)) throw new InvalidDataException($"Mismatch at {offset}");
             });
             Array.Sort(ms);
             Console.WriteLine($"PASS {name} 32 random 4 KiB: median {ms[16]:F2} ms, p95 {ms[30]:F2} ms, total {elapsed.Elapsed.TotalMilliseconds:F1} ms");
+        }
+        var offsets = chunks.Skip(64).Select(c => (long)c.Offset + 16384).ToArray();
+        if (offsets.Length != 32) throw new InvalidDataException("Too few distinct chunks.");
+        using var direct = ChunkReader.Streaming(settings: new(ReadMode.Demand, 32, 12));
+        var expected = new byte[32][];
+        foreach (var source in new[] { "local", "mounted", "reader" })
+        {
+            double[] ms = new double[32];
+            var elapsed = Stopwatch.StartNew();
+            await Parallel.ForEachAsync(Enumerable.Range(0, 32), new ParallelOptions { MaxDegreeOfParallelism = 12 },
+                async (i, ct) =>
+                {
+                    byte[] data = new byte[4096];
+                    long t = Stopwatch.GetTimestamp();
+                    int n = source switch
+                    {
+                        "local" => RandomAccess.Read(reference, data, offsets[i]),
+                        "mounted" => await RandomAccess.ReadAsync(handle, data, offsets[i], ct),
+                        _ => await direct.ReadAsync(file, (ulong)offsets[i], data.Length,
+                            (a, s, dest, length) => Array.Copy(a, s, data, dest, length))
+                    };
+                    ms[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+                    if (source == "local") expected[i] = data;
+                    if (n != data.Length || !data.AsSpan().SequenceEqual(expected[i])) throw new IOException("Parallel mismatch");
+                });
+            Array.Sort(ms);
+            Console.WriteLine($"PASS {source} same 32 offsets: p50 {ms[15]:F2} ms p95 {ms[30]:F2} ms p99 {ms[31]:F2} ms total {elapsed.Elapsed.TotalMilliseconds:F1} ms");
         }
     }
 

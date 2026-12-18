@@ -24,6 +24,7 @@ internal sealed partial class DepotVolume
         var parent = Parent(name);
         if (parent == null) return STATUS_OBJECT_PATH_NOT_FOUND;
         if (parent.Owner.Changes == null) return STATUS_MEDIA_WRITE_PROTECTED;
+        if (cachedReads) HandleCache.Disable();
         var entry = parent.Owner.Create(parent, Path.GetFileName(name), (options & 1) != 0);
         info = entry.Info;
         normalized = entry.Path;
@@ -49,7 +50,10 @@ internal sealed partial class DepotVolume
             if (length == 0) return STATUS_SUCCESS;
             var data = new byte[length];
             Marshal.Copy(buffer, data, 0, data.Length);
-            e.Owner.Change(e, checked((long)offset), data);
+            // A cached read handle can trigger a full-page writeback on
+            // truncate. Elide it only if the entire range is already durable.
+            if (!constrained || !e.Owner.AlreadyStored(e, reader, offset, data))
+                e.Owner.Change(e, checked((long)offset), data);
             bytes = length;
             info = e.Info;
             return STATUS_SUCCESS;
