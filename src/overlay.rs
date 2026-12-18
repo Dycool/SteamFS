@@ -1,0 +1,234 @@
+use anyhow::{Result, ensure};
+use parking_lot::Mutex;
+use rusqlite::{Connection, Transaction, params};
+use std::{
+    fs::{self, File},
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+    time::UNIX_EPOCH,
+};
+
+pub fn now() -> u64 {
+    116444736000000000 + UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos() as u64 / 100
+}
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub app: u32,
+    pub path: String,
+    pub kind: i32,
+    pub source: String,
+    pub hash: String,
+    pub base: u64,
+    pub size: u64,
+    pub time: u64,
+}
+impl Row {
+    pub fn empty(app: u32, path: String, kind: i32) -> Self {
+        Self {
+            app,
+            path,
+            kind,
+            source: String::new(),
+            hash: String::new(),
+            base: 0,
+            size: 0,
+            time: now(),
+        }
+    }
+    fn save(&self, t: &Transaction) -> Result<()> {
+        t.execute(
+            "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?)",
+            params![
+                self.app,
+                self.path,
+                self.kind,
+                self.source,
+                self.hash,
+                i64::try_from(self.base)?,
+                i64::try_from(self.size)?,
+                i64::try_from(self.time)?
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn num(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    let n: i64 = row.get(idx)?;
+    n.try_into()
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, n))
+}
+pub struct Overlay {
+    db: Mutex<Connection>,
+    _lease: File,
+    root: std::path::PathBuf,
+}
+impl Overlay {
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lease = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(dir.join("changes.db.lock"))?;
+        let db = Connection::open(dir.join("changes.db"))?;
+        db.create_collation("WINPATH", |a, b| a.to_uppercase().cmp(&b.to_uppercase()))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS files(app INTEGER,path TEXT,kind INTEGER,source TEXT,hash TEXT,base INTEGER,size INTEGER,time INTEGER,PRIMARY KEY(app,path));
+    CREATE TABLE IF NOT EXISTS writes(app INTEGER,path TEXT,start INTEGER,bytes BLOB,PRIMARY KEY(app,path,start));
+    CREATE UNIQUE INDEX IF NOT EXISTS file_names ON files(app,path COLLATE WINPATH);")?;
+        Ok(Self {
+            db: Mutex::new(db),
+            _lease: lease,
+            root: dir.to_owned(),
+        })
+    }
+    pub fn free_space(&self) -> u64 {
+        fs2::available_space(&self.root).unwrap_or_default()
+    }
+    pub fn rows(&self, app: u32) -> Result<Vec<Row>> {
+        let db = self.db.lock();
+        let mut q=db.prepare("SELECT path,kind,source,hash,base,size,time FROM files WHERE app=? ORDER BY length(path)")?;
+        let rows = q.query_map([app], |r| {
+            Ok(Row {
+                app,
+                path: r.get(0)?,
+                kind: r.get(1)?,
+                source: r.get(2)?,
+                hash: r.get(3)?,
+                base: num(r, 4)?,
+                size: num(r, 5)?,
+                time: num(r, 6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    fn slices(db: &Connection, row: &Row, start: u64, end: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut q = db.prepare(
+            "SELECT start,bytes FROM writes WHERE app=?1 AND path=?2
+     AND start>=COALESCE((SELECT max(start) FROM writes WHERE app=?1 AND path=?2 AND start<=?3),?3)
+     AND start<?4 AND start+length(bytes)>?3 ORDER BY start",
+        )?;
+        let rows = q.query_map(
+            params![
+                row.app,
+                row.path,
+                i64::try_from(start)?,
+                i64::try_from(end)?
+            ],
+            |r| Ok((num(r, 0)?, r.get(1)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn ranges(&self, row: &Row, start: u64, end: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        Self::slices(&self.db.lock(), row, start, end)
+    }
+    // Only writes made by the caller go in the database. Truncation permanently
+    // shortens the visible original prefix, including after a later extension.
+    pub fn update(&self, row: &Row, start: u64, data: Option<&[u8]>) -> Result<()> {
+        ensure!(
+            row.size <= i64::MAX as u64 && row.base <= row.size,
+            "Invalid length"
+        );
+        let mut db = self.db.lock();
+        let t = db.transaction()?;
+        let end = if let Some(d) = data {
+            start
+                .checked_add(d.len() as u64)
+                .ok_or(anyhow::anyhow!("Write overflow"))?
+        } else {
+            t.execute(
+                "DELETE FROM writes WHERE app=? AND path=? AND start>=?",
+                params![row.app, row.path, i64::try_from(start)?],
+            )?;
+            i64::MAX as u64
+        };
+        let insert = |pos: u64, bytes: &[u8]| {
+            t.execute(
+                "INSERT INTO writes VALUES(?,?,?,?)",
+                params![row.app, row.path, pos as i64, bytes],
+            )
+        };
+        for (pos, old) in Self::slices(&t, row, start, end)? {
+            t.execute(
+                "DELETE FROM writes WHERE app=? AND path=? AND start=?",
+                params![row.app, row.path, pos as i64],
+            )?;
+            if pos < start {
+                insert(pos, &old[..(start - pos) as usize])?;
+            }
+            if pos + old.len() as u64 > end {
+                insert(end, &old[(end - pos) as usize..])?;
+            }
+        }
+        if let Some(d) = data
+            && !d.is_empty()
+        {
+            insert(start, d)?;
+        }
+        row.save(&t)?;
+        t.commit()?;
+        Ok(())
+    }
+    pub fn remove(&self, row: &Row, replacement: Option<&Row>) -> Result<()> {
+        let mut db = self.db.lock();
+        let t = db.transaction()?;
+        let same = replacement.is_some_and(|r| r.path.to_uppercase() == row.path.to_uppercase());
+        if let Some(new) = replacement {
+            ensure!(new.app == row.app, "Cross-game rename");
+            if !same {
+                t.execute(
+                    "DELETE FROM writes WHERE app=? AND path=? COLLATE WINPATH",
+                    params![new.app, new.path],
+                )?;
+            }
+            t.execute(
+                "UPDATE writes SET path=? WHERE app=? AND path=?",
+                params![new.path, row.app, row.path],
+            )?;
+            new.save(&t)?;
+        }
+        if !same {
+            t.execute(
+                "DELETE FROM writes WHERE app=? AND path=?",
+                params![row.app, row.path],
+            )?;
+            Row::empty(row.app, row.path.clone(), -1).save(&t)?;
+        }
+        t.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Overlay::open(dir.path())?;
+        assert!(Overlay::open(dir.path()).is_err());
+        let mut r = Row::empty(12, "a".into(), 0);
+        r.size = 8;
+        db.update(&r, 0, Some(b"12345678"))?;
+        db.update(&r, 2, Some(b"ab"))?;
+        r.size = 5;
+        db.update(&r, 5, None)?;
+        let mut dst = r.clone();
+        dst.path = "b".into();
+        db.remove(&r, Some(&dst))?;
+        drop(db);
+        let db = Overlay::open(dir.path())?;
+        assert_eq!(db.rows(12)?.len(), 2);
+        assert_eq!(
+            db.ranges(&dst, 0, 8)?
+                .into_iter()
+                .flat_map(|x| x.1)
+                .collect::<Vec<_>>(),
+            b"12ab5"
+        );
+        Ok(())
+    }
+}

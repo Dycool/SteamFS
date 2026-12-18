@@ -1,7 +1,12 @@
-bin/
-obj/
+/bin/
+/obj/
+/tests/bin/
+/tests/obj/
+/native/bin/
 .vs/
 *.user
 *.suo
 *.binlog
 TestResults/
+/target/
+/native/obj/

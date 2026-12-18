@@ -1,3 +1,5 @@
+> Historical notes from the earlier implementation. See [Rust benchmarks](RUST_BENCHMARKS.md) and [current commands](../README.md).
+
 # Why cold launches leave bandwidth unused
 
 SteamFS can run up to 16 chunk transfers at once. During the 136-second CS2 launch into Mirage, it spent 111.6 seconds with just one to three distinct chunks pending on behalf of the game. Raising the transfer limit alone would do little during those intervals. SteamFS needs to identify useful work earlier.

@@ -1,3 +1,5 @@
+> Historical notes from the earlier implementation. See [Rust benchmarks](RUST_BENCHMARKS.md) and [current commands](../README.md).
+
 # Adaptive read-ahead and speculative chunk fetching
 
 **Status:** Preferred development direction (17 December 2026).

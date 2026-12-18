@@ -1,3 +1,5 @@
+> Historical notes from the earlier implementation. See [Rust benchmarks](RUST_BENCHMARKS.md) and [current commands](../README.md).
+
 # Real-time read prediction for a first launch
 
 The [cold-start measurements](COLD_START_CONCURRENCY.md) point to a specific question. How often do apparently random reads come from several predictable streams mixed together? SteamFS currently tracks a single access pattern per file in its default adaptive reader. The following projects suggest ways to recognize more patterns during a fresh mount. These are research references and proposed experiments.

@@ -1,0 +1,259 @@
+#![forbid(unsafe_code)]
+mod driver;
+mod gui;
+mod overlay;
+mod predict;
+mod reader;
+mod steam;
+mod volume;
+use anyhow::{Context, Result, bail, ensure};
+use overlay::Overlay;
+use predict::Mode;
+use reader::Reader;
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+use steam::Session;
+use volume::Volume;
+use winfsp::host::{FileSystemHost, VolumeParams};
+
+fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
+    let value = std::env::var(name).map_or(Ok(default), |s| s.parse())?;
+    ensure!(
+        (min..=max).contains(&value),
+        "Bad {name}, expected {min}..{max}"
+    );
+    Ok(value)
+}
+pub fn start(desktop: bool) -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if desktop && args.is_empty() {
+        return gui::run();
+    }
+    run(args, None)
+}
+
+// WinFsp's bundled build bindings support delay-loading a DLL beside the
+// application. Use the user's installed runtime and never overwrite a file.
+fn init_driver() -> Result<winfsp::FspInit> {
+    let runtime =
+        driver::installed().context("Install WinFsp from https://winfsp.dev/rel/ and retry")?;
+    let dest = std::env::current_exe()?.with_file_name("winfsp-x64.dll");
+    if !dest.try_exists()? {
+        let mut src = fs::File::open(runtime)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().context("Application folder")?)
+            .context("Extract SteamFS to a writable folder")?;
+        std::io::copy(&mut src, &mut tmp)?;
+        tmp.persist_noclobber(dest)?;
+    }
+    Ok(winfsp::winfsp_init()?)
+}
+
+fn run(mut args: Vec<String>, control: Option<gui::Control>) -> Result<()> {
+    let events = control.as_ref().map(|c| &c.events);
+    let stop = control.as_ref().map(|c| c.stop.clone()).unwrap_or_default();
+    let anonymous = args.last().is_some_and(|s| s == "--anonymous");
+    if anonymous {
+        args.pop();
+    }
+    let qr = args.last().is_some_and(|s| s == "--qr");
+    if qr {
+        ensure!(!anonymous, "Select one authentication mode");
+        args.pop();
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args == ["logout"] {
+        let p = steam::session_path()?;
+        if p.try_exists()? {
+            fs::remove_file(p)?;
+        }
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(16)
+        .enable_all()
+        .build()?;
+    if args == ["login"] {
+        rt.block_on(async{
+    tokio::select!{
+        result=Session::connect(false,true,true,events)=>{result?;},
+        _=async{while !stop.load(Ordering::Relaxed){tokio::time::sleep(Duration::from_millis(150)).await}}=>{},
+        _=tokio::time::sleep(Duration::from_secs(180))=>bail!("Sign-in timed out. Try again.")
+    }
+    Ok::<_,anyhow::Error>(())
+ })?;
+        println!("Saved SteamFS login.");
+        return Ok(());
+    }
+    let (app, depot, drive) = match args.as_slice() {
+        ["library" | "unmount", d] => (None, None, *d),
+        ["game" | "check-game", a, d] => (Some(a.parse()?), None, *d),
+        ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
+        _ => {
+            println!(
+                "SteamFS login | logout | unmount S: | library S: [--qr|--anonymous] | game <app> S: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test."
+            );
+            return Ok(());
+        }
+    };
+    ensure!(
+        drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.ends_with(':'),
+        "Use a drive letter such as S:"
+    );
+    let drive = drive.to_ascii_uppercase();
+    let root = format!("{drive}\\");
+    let home = steam::home()?;
+    fs::create_dir_all(&home)?;
+    let flag = home.join(format!("drive-{}.stop", &drive[..1]));
+    if args[0] == "unmount" {
+        ensure!(flag.try_exists()?, "No Rust mount on {drive}");
+        fs::write(&flag, b"stop")?;
+        return Ok(());
+    }
+    ensure!(!Path::new(&root).try_exists()?, "Drive already in use");
+    let _fsp = init_driver()?;
+    let mode = if let Some(c) = &control {
+        c.mode
+    } else {
+        Mode::parse(&std::env::var("STEAMFS_READ_MODE").unwrap_or("NextChunk".into()))?
+    };
+    let cap = if let Some(c) = &control {
+        c.cap
+    } else {
+        number("STEAMFS_RAM_MIB", 8192, 32, 8192)?
+    };
+    let transfers = number("STEAMFS_TRANSFERS", 16, 2, 16)?;
+    let check = args[0].starts_with("check");
+    let writable = depot.is_none() && !check;
+    println!("Rust SteamFS {mode:?}, RAM ceiling {cap} MiB, {transfers} slots");
+    let session = Arc::new(rt.block_on(Session::connect(
+        app.is_none() && !anonymous,
+        qr,
+        false,
+        events,
+    ))?);
+    let games = match app {
+        Some(id) if depot.is_none() => vec![(id, String::from("App"))],
+        Some(_) => vec![],
+        None => rt.block_on(session.games())?,
+    };
+    let count = games.len();
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    println!("{} catalog entries", count);
+    let overlay = if writable {
+        Some(Overlay::open(
+            &std::env::var_os("STEAMFS_OVERLAY_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| home.join("overlays"))
+                .join(&session.profile),
+        )?)
+    } else {
+        None
+    };
+    let reader = {
+        let _guard = rt.enter();
+        Reader::new(mode, cap, transfers)
+    };
+    let fs = Volume::library(rt.handle().clone(), session, reader.clone(), games, overlay);
+    if let (Some(a), Some(d)) = (app, depot) {
+        fs.load(a, "", Some(d))?
+    }
+    let mut params = VolumeParams::new();
+    params
+        .filesystem_name("SteamFS")
+        .sector_size(512)
+        .sectors_per_allocation_unit(8)
+        .max_component_length(255)
+        .case_preserved_names(true)
+        .unicode_on_disk(true)
+        .read_only_volume(!writable)
+        .file_info_timeout(
+            if writable && std::env::var("STEAMFS_WINDOWS_CACHE").as_deref() == Ok("0") {
+                0
+            } else {
+                u32::MAX
+            },
+        )
+        .flush_and_purge_on_cleanup(true)
+        .post_cleanup_when_modified_only(true)
+        .irp_timeout(60000);
+    let mut host = FileSystemHost::<Volume>::new(params, fs)?;
+    if control.is_none() {
+        let signal = stop.clone();
+        ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    }
+    host.mount(drive.clone())?;
+    host.start_with_threads(32)?;
+    println!("Mounted {drive}. Close games and press Ctrl+C to stop.");
+    let result = (|| -> Result<()> {
+        fs::write(&flag, b"running")?;
+        if check {
+            let dir = if depot.is_none() {
+                format!(r"{root}App [{}]\Files", app.context("Missing app")?)
+            } else {
+                root
+            };
+            return sample(Path::new(&dir));
+        }
+        let start = Instant::now();
+        let mut last = start;
+        let mut tick = 0;
+        if let Some(tx) = events {
+            let _ = tx.send(gui::Event::Mounted(count));
+        }
+        while !stop.load(Ordering::Relaxed) {
+            if let Some(tx) = events {
+                if tick % 4 == 0
+                    && tx
+                        .send(gui::Event::Sample(reader.snapshot(), start.elapsed()))
+                        .is_err()
+                {
+                    break;
+                }
+                tick += 1;
+            }
+            if fs::read(&flag).is_ok_and(|s| s == b"stop") {
+                break;
+            }
+            if last.elapsed() >= Duration::from_secs(5) {
+                println!("{}s {}", start.elapsed().as_secs(), reader.stats());
+                last = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
+    })();
+    host.stop();
+    host.unmount();
+    drop(host);
+    let _ = fs::remove_file(flag);
+    println!("Unmounted. {}", reader.stats());
+    result
+}
+fn sample(dir: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(d) = dirs.pop() {
+        for file in fs::read_dir(d)? {
+            let f = file?;
+            let m = f.metadata()?;
+            if m.is_dir() {
+                dirs.push(f.path())
+            } else if m.len() >= 4096 {
+                let mut bytes = [0; 4096];
+                fs::File::open(f.path())?.read_exact(&mut bytes)?;
+                println!(
+                    "Read 4096 verified bytes via WinFsp from {}",
+                    f.path().display()
+                );
+                return Ok(());
+            }
+        }
+    }
+    bail!("No file with at least 4096 bytes")
+}

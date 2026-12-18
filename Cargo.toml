@@ -1,0 +1,45 @@
+[package]
+name = "steamfs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+default-run = "steamfs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+fs2 = "0.4"
+
+stellar-agent-windows-identity = "=0.2.0-alpha.2"
+sha2 = "0.11"
+reqwest = {version = "0.13", default-features = false, features = ["rustls-no-provider"]}
+rustls = {version = "0.23", default-features = false, features = ["ring","std","tls12"]}
+sha1 = "0.11"
+hex = "0.4"
+futures = "0.3"
+winreg = "0.55"
+anyhow = "1"
+steamwire = "0.3"
+winfsp = { version = "0.13.3", features = ["windows-62"] }
+windows = {version = "0.62", features = ["Win32_Foundation"]}
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+zeroize = "1"
+qrcode = {version = "0.14",default-features = false}
+rusqlite = {version = "0.38",features = ["bundled","collation"]}
+sysinfo = {version="0.37",default-features=false,features=["system"]}
+ctrlc = "3"
+tempfile = "3"
+parking_lot = "0.12"
+
+[build-dependencies]
+winresource = "0.1"
+resvg = {version = "0.45", default-features = false}
+ico = "0.4"
+winfsp = { version = "0.13.3", features = ["build","windows-62"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2

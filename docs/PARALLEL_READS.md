@@ -1,3 +1,5 @@
+> Historical notes from the earlier implementation. See [Rust benchmarks](RUST_BENCHMARKS.md) and [current commands](../README.md).
+
 # Parallel read measurements
 
 Windows x64, WinFsp 2.2, 18 December 2026. The measurements below separate the application, Windows filesystem path and mount reader. All launch profiles, preparation, executable parsing and engine-specific prefetch were off. Raw test timings include scheduler and timer effects.
