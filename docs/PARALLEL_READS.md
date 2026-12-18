@@ -65,4 +65,40 @@ The same Windows client launched CS2 from a fresh library mount with `-novid -co
 
 Near the in-game transition, unused predictions totaled 635 MB in the first run and 336 MB in the second. The first sample was four seconds before the transition and the second one second after. The second sample showed 4,495 MiB of compressed CDN traffic, 4,175 MiB of distinct demand, zero repeat MiB and 5,899 MiB of decoded buffers. Of 1,080 completed predictions, 658 were used. Peak simultaneous transfers reached 13. Approximate p95 times were 0.023 ms for demand admission, 110 ms for transfer including decoding and 85 ms for reader calls.
 
-Each build ran once. The result cannot isolate the effect of each tuning change or establish a reproducible launch speedup across games. These checks do not measure frame times or sustained multiplayer behavior. The 30-second target was not reached.
+Each build had one cold run. The result cannot isolate the effect of each tuning change or establish a reproducible launch speedup across games. These checks do not measure frame times or sustained multiplayer behavior. Neither cold run reached one minute.
+
+### Fresh mounts with adaptive CDN selection and optional x64 decoding
+
+Two further launches used the same command, manifest, and account, and new SteamFS processes. Each mount reported zero reads, RAM hits and CDN bytes at launch. No launch hints, recorded read history, advance downloads, or installed files were used by the reader. These are first launches from the perspective of SteamFS. Persistent game writes and the desktop Steam, Windows and CDN caches were left intact. The game ran from the S: executable in both cases. Steam skipped the same restricted depot.
+
+| Reader | Mount to process | Process to map request | Map request to in-game | Process to in-game | Mount to in-game |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Adaptive with CDN selection, SteamKit decoding | 9 s | 98 s | 68 s | 166 s | 175 s |
+| Adaptive with CDN selection, x64 LZMA | 7 s | 82 s | 54 s | 136 s | 143 s |
+
+The server change alone showed no launch gain. The native run reached the in-game event 30 seconds earlier than the preceding run. Each combination was timed once. Network and machine load varied. The 60-second target remains open.
+
+One second before the native run reached in-game, SteamFS reported 4,320 MiB of compressed traffic, 4,014 MiB of distinct demand, zero repeat MiB and 5,672 MiB of decoded buffers. The reader had performed 4,336 native decodes. Transfer p50/p95 including decoding was about 51/85 ms. Demand admission p95 was 0.023 ms. Across the first 135 seconds, outstanding demand occupied 122.8 seconds.
+
+| Pending distinct demand chunks | Elapsed time |
+| --- | ---: |
+| 1 | 38.1 s |
+| 2 or 3 | 73.5 s |
+| 4 or more | 11.2 s |
+
+These counters measure outstanding reads, including queued work and copies. They exclude unrequested speculation. The game can do other work during these intervals. The reader spent 111.6 seconds with only one to three pending demand chunks despite a peak of 13 transfers. At exactly 60 seconds the reader had fetched 1,460 MiB, of which 1,383 MiB was distinct demand. Reaching the target with a similar traffic volume would require roughly 72 MiB/s over the entire launch, including the early low-concurrency phase.
+
+A separate diagnostic sampled 4 KiB from the middle chunk of each of 128 CS2 archives at depth three. Each sample matched the installed game. The HTTP/1.1 runs showed approximate median decode times of 46 ms with SteamKit and 25 ms with native decoding. The native path handled 117 of those 128 chunks. HTTP/2 with SteamKit took 5.10 seconds for the group versus 3.20 seconds using HTTP/1.1 with SteamKit. The game launches kept the original HTTP protocol.
+
+After the game reached Mirage, a separate comparison mount running the rebuilt x64 library verified 24 file ranges, 831 HUD/UI icon ranges and all seeded random samples against installed build 27459479, depot 2347770, manifest 2937179926468589707. The blocking parallel group took 420 ms. For the same 32 asynchronous offsets, mounted reads took 468 ms, direct reader calls 445 ms and local reads 4.1 ms. The sequential test measured 75.05 MiB/s. Mounted asynchronous reads were slower in this sample than the earlier 395 ms run. Byte comparisons do not verify HUD rendering.
+
+### Same-mount relaunch
+
+After closing CS2, a new process launched with the same arguments on the revised reader without remounting. The generic RAM window already held 6,674 MiB. No saved profile or preparation command was used. Windows and Steam also retained their normal caches.
+
+| Start condition | Process to map request | Map request to in-game | Total |
+| --- | ---: | ---: | ---: |
+| Empty SteamFS reader | 96 s | 69 s | 165 s |
+| Same mount, warm RAM | 12 s | 4 s | 16 s |
+
+During the warm launch the mount reported 26,725 RAM hits for 26,762 chunk lookups (99.86%). The last idle sample and the sample in the second of the in-game transition showed an increase of about 117 MiB of compressed CDN payload. Counters are sampled every five seconds and include speculative work. A remount clears the reader and memory pressure can evict data between sessions. This single repeat launch measures reuse on one machine.

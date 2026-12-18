@@ -8,6 +8,18 @@ SteamFS presents your Steam library as a Windows drive. Your PC streams authoriz
 
 Use Windows x64, the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), and [WinFsp](https://winfsp.dev/rel/) (tested with 2.2). The build uses the installed `winfsp-msil.dll`. For a custom installation, set the `WinFspPath` environment variable to its containing directory.
 
+### Optional x64 LZMA decoder
+
+For games with VZip chunks, build the native decoder before building SteamFS. From the repository root in an **x64 Native Tools Command Prompt for VS 2022**, with the C++ workload and 7-Zip installed, run
+
+```bat
+powershell -NoProfile -File native\build.ps1
+dotnet build -c Release
+dotnet run -c Release --no-build -- library S:
+```
+
+The script verifies the SHA-256 of the [7-Zip LZMA SDK 26.06](https://www.7-zip.org/sdk.html), then builds its C and x64 assembly decoder locally. Use `-Archive` for an existing SDK archive or `-SevenZip` to specify the extractor. The .NET build copies `native/bin/SteamFS.Lzma.dll` beside the app if present. With no DLL in the application folder, SteamKit handles all decoding. The decoder uses the existing output buffer as its dictionary. SteamFS checks frame length, Adler-32 and the manifest chunk ID before releasing native results. Other formats still use SteamKit. The mount log counts successful native decodes under `x64 LZMA`.
+
 ### Mount your library
 
 From the repository root, pick a free drive letter and run
@@ -102,14 +114,16 @@ SteamFS keeps an SQLite database in `%LOCALAPPDATA%\SteamFS\overlays\<SteamID>\c
 
 [SteamPipe](https://partner.steamgames.com/doc/sdk/uploading) divides file content into independently compressed and encrypted chunks, commonly around 1 MiB. A read inside one chunk requires that chunk. A read straddling a boundary requires both. CDN traffic depends on compression and the requests Windows actually sends to WinFsp.
 
-1. SteamFS resolves up to four depots at once, preserving the original mount order. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client and distributes overlapping requests across up to four eligible Steam hosts. Transient errors get up to three attempts. Remount to refresh the manifest or recover a lost session.
+1. SteamFS resolves up to four depots at once, preserving the original mount order. `SteamDepot` uses SteamKit2 to pin a manifest for the lifetime of the drive. It reuses an HTTPS CDN client and distributes overlapping requests across up to four eligible Steam hosts. The selector weighs in-flight work and recent chunk times within this mount. No separate probe requests are sent. Transient errors get up to three attempts. Remount to refresh the manifest or recover a lost session.
 2. `DepotVolume` builds a case-insensitive directory tree with 64-bit sizes. Enumeration and metadata queries require no asset data. Links, conflicting paths and unsupported chunk layouts fail at mount time. Timestamps use the manifest creation time.
-3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. SteamKit2 processes each complete chunk, checking decompressed length and Adler-32. Reads stop at EOF.
+3. `ChunkReader` binary searches the sorted offsets, shares simultaneous requests for the same manifest chunk, and copies just the intersecting bytes into the WinFsp buffer. Both decoder paths check decompressed length and Adler-32. Reads stop at EOF.
 4. Up to 16 parallel transfers share a decoded buffer budget including active downloads. Every three seconds SteamFS checks available physical memory plus the buffers it can reclaim. It targets 80% of the amount above 4 GiB, bounded between 32 MiB and 8 GiB. It allocates buffers on demand, preferentially evicts unused predictions and cuts the target further when Windows reports under 2 GiB available. Active requests can finish as the budget shrinks. Eviction and unmount clear the buffers. SteamFS writes no downloaded asset cache to disk.
 
 ### Parallel reads
 
 The default reader learns from live requests without using game names, executable formats or saved history. It recognizes scans and repeating byte strides, resolves predictions against actual manifest boundaries, and shortens its window after a seek. Demand misses go to the front of the scheduler. When the game asks for a prediction in progress, SteamFS shares the transfer. Queued predictions can be promoted or dropped. Speculation leaves up to two transfer slots available for demand.
+
+The log groups elapsed time with outstanding demand by the number of unique chunks pending (one, two to three, or four and above). It counts a shared transfer once and includes queue time. This helps distinguish a shallow request stream from a saturated scheduler.
 
 The initial limit is 12 simultaneous transfers. The scheduler samples completion rate and transfer time including decoding under load, then adjusts up to 16. Errors and low memory reduce the limit. The RAM accounting includes a scratch estimate for encrypted and decrypted input alongside in-flight decoded data.
 

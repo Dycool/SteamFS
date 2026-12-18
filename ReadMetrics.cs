@@ -28,12 +28,26 @@ internal sealed class Latency
 internal sealed class ReadMetrics
 {
     internal readonly Latency Reads = new(), Queue = new(), Fetch = new();
+    // Integrate wall time with outstanding demand transfers, including
+    // promotions. Overlapping waits are counted once regardless of fanout.
+    private readonly long[] occupied = new long[3];
+    private long changed;
+    internal int Waiting { get; private set; }
+    internal void ChangeDemand(int delta)
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (Waiting > 0) occupied[Waiting == 1 ? 0 : Waiting <= 3 ? 1 : 2] += now - changed;
+        changed = now;
+        Waiting += delta;
+    }
+    private double Seconds(int i) => occupied[i] / (double)Stopwatch.Frequency;
     internal long SpecBytes, UsedBytes, SpecCount, Useful, Promotions, Canceled, Joins, Requests, Ready;
     internal long Unused => SpecBytes - UsedBytes;
     public override string ToString() =>
         $"RAM {Ready}/{Requests} chunks, joined {Joins}, prefetch used {Useful}/{SpecCount}, " +
         $"spec {SpecBytes} B, unused {Unused} B, promoted {Promotions}, canceled {Canceled}, " +
-        $"p50/p95/p99 ms read {Reads}, demand queue {Queue}, transfer {Fetch}";
+        $"p50/p95/p99 ms read {Reads}, demand queue {Queue}, transfer {Fetch}, " +
+        $"pending demand seconds (1/2-3/4+) {Seconds(0):F1}/{Seconds(1):F1}/{Seconds(2):F1}";
 }
 
 // Tune only when enough work was offered to saturate the current limit.

@@ -15,6 +15,7 @@
     <Reference Include="winfsp-msil">
       <HintPath>$(WinFspPath)\winfsp-msil.dll</HintPath>
     </Reference>
+    <None Include="native/bin/SteamFS.Lzma.dll" Condition="Exists('native/bin/SteamFS.Lzma.dll')" Link="SteamFS.Lzma.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="tests/**/*.cs" />
   </ItemGroup>
 </Project>

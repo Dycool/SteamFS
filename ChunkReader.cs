@@ -133,7 +133,7 @@ internal sealed class ChunkReader(DownloadChunk? download = null, int parallelis
             lock (sync)
                 return $"{reads:N0} reads, {bytes:N0} bytes returned, {hits:N0} RAM hits, {allocated / MiB}/{budget / MiB} MiB, " +
                     $"CDN {wire / MiB} MiB, distinct requested {required / MiB} MiB, repeat {repeated / MiB} MiB, " +
-                    $"fetch {elapsedFetch / 1000.0:F1} worker seconds, peak {peak}/{limit.Current} transfers, scratch {workspace / MiB} MiB, {Metrics}";
+                    $"fetch {elapsedFetch / 1000.0:F1} worker seconds, peak {peak}/{limit.Current} transfers, scratch {workspace / MiB} MiB, {Metrics}, x64 LZMA {ChunkDecoder.Native}";
         }
     }
 
@@ -459,7 +459,11 @@ internal sealed class ChunkReader(DownloadChunk? download = null, int parallelis
             {
                 t = new(file, chunk, rank) { Requested = copy != null };
                 active.Add(chunk, t);
-                if (t.Requested) t.Node = demand.AddLast(t);
+                if (t.Requested)
+                {
+                    Metrics.ChangeDemand(1);
+                    t.Node = demand.AddLast(t);
+                }
                 else
                 {
                     var after = guesses.First;
@@ -473,6 +477,7 @@ internal sealed class ChunkReader(DownloadChunk? download = null, int parallelis
                 if (!t.Requested)
                 {
                     Metrics.Promotions++;
+                    Metrics.ChangeDemand(1);
                     t.Requested = true;
                     if (t.Node != null)
                     {
@@ -543,7 +548,11 @@ internal sealed class ChunkReader(DownloadChunk? download = null, int parallelis
                 if (--t.Users == 0)
                 {
                     active.Remove(chunk);
-                    if (t.Requested) UsePrediction(chunk);
+                    if (t.Requested)
+                    {
+                        Metrics.ChangeDemand(-1);
+                        UsePrediction(chunk);
+                    }
                     if (result != null && window && !closed && allocated + workspace <= budget)
                     {
                         cached.Add(chunk, (t.Requested ? lru : speculative).AddLast((chunk, result)));

@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using SteamKit2;
@@ -10,7 +12,8 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
     private Server[] servers = [];
     private byte[] key = [];
     private int preferred;
-    private readonly int[] inFlight = new int[4];
+    private CdnRoutes routes = null!;
+    private readonly Latency network = new(), decode = new();
     private long downloads, compressedBytes;
 
     public async Task<DepotManifest> LoadAsync(ulong gid)
@@ -39,40 +42,49 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
         if (manifest.DepotID != depotId || manifest.ManifestGID != gid || manifest.FilenamesEncrypted)
             throw new InvalidDataException("Unexpected or encrypted manifest.");
         Console.WriteLine($"Manifest {gid}, {manifest.Files?.Count} entries, {manifest.TotalUncompressedSize:N0} logical bytes.");
+        routes = new CdnRoutes(Math.Min(4, servers.Length));
         return manifest;
     }
 
     public async Task<int> DownloadAsync(DepotManifest.ChunkData chunk, byte[] destination)
     {
-        // Keep solitary reads on a warm connection. Spread overlapping transfers
-        // over eligible Steam servers without requesting duplicate ranges.
-        int lane = 0;
-        lock (inFlight)
-        {
-            for (int i = 1; i < Math.Min(inFlight.Length, servers.Length); i++)
-                if (inFlight[i] < inFlight[lane]) lane = i;
-            inFlight[lane]++;
-        }
+        int lane = routes.Acquire();
+        long started = Stopwatch.GetTimestamp();
+        bool success = false;
         try
         {
-            var count = await RequestAsync((s, auth) =>
-                cdn.DownloadDepotChunkAsync(depotId, chunk, s, destination, key, cdnAuthToken: auth), lane);
+            var count = await RequestAsync(async (server, auth) =>
+            {
+                var raw = ArrayPool<byte>.Shared.Rent((int)chunk.CompressedLength);
+                try
+                {
+                    long start = Stopwatch.GetTimestamp();
+                    int length = await cdn.DownloadDepotChunkAsync(depotId, chunk, server, raw, cdnAuthToken: auth);
+                    network.Record(start);
+                    start = Stopwatch.GetTimestamp();
+                    int written = ChunkDecoder.Process(chunk, raw.AsSpan(0, length), destination, key);
+                    decode.Record(start);
+                    return written;
+                }
+                finally { ArrayPool<byte>.Shared.Return(raw); }
+            }, lane);
+            success = true;
             Interlocked.Increment(ref downloads);
             Interlocked.Add(ref compressedBytes, chunk.CompressedLength);
             return count;
         }
-        finally { lock (inFlight) inFlight[lane]--; }
+        finally { routes.Release(lane, chunk.CompressedLength, Stopwatch.GetElapsedTime(started).TotalMilliseconds, success); }
     }
 
     private readonly Dictionary<string, SteamContent.CDNAuthToken> tokens = new();
     private readonly SemaphoreSlim tokenLock = new(1);
 
-    private async Task<T> RequestAsync<T>(Func<Server, string?, Task<T>> fetch, int lane = 0)
+    private async Task<T> RequestAsync<T>(Func<Server, string?, Task<T>> fetch, int? lane = null)
     {
-        var start = Volatile.Read(ref preferred);
+        int start = preferred;
         for (int attempt = 0; ; attempt++)
         {
-            int index = (start + lane + attempt) % servers.Length;
+            int index = (start + (lane ?? 0) + attempt) % servers.Length;
             var server = servers[index];
             string host = server.Host!;
             string? auth = null;
@@ -103,7 +115,7 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
                     finally { tokenLock.Release(); }
                     result = await fetch(server, auth);
                 }
-                if (lane == 0 && attempt != 0) Volatile.Write(ref preferred, index);
+                if (lane == null) preferred = index;
                 return result;
             }
             catch (Exception e) when (attempt < 2 && IsTransient(e))
@@ -124,6 +136,7 @@ internal sealed class SteamDepot(SteamClient steam, Client cdn, uint appId, uint
     {
         CryptographicOperations.ZeroMemory(key);
         tokenLock.Dispose();
-        Console.WriteLine($"Depot {depotId}: {downloads} chunks, {compressedBytes:N0} compressed payload bytes (successful requests).");
+        Console.WriteLine($"Depot {depotId}: {downloads} chunks, {compressedBytes:N0} compressed payload bytes (successful requests). " +
+            $"p50/p95/p99 ms network {network}, decode {decode}.");
     }
 }

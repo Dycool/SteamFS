@@ -26,6 +26,28 @@ static void Assert(bool condition, string message)
     if (!condition) throw new Exception(message);
 }
 
+DecoderTests.Run();
+
+var routes = new CdnRoutes(4);
+int[] lanes = Enumerable.Range(0, 4).Select(_ => routes.Acquire()).ToArray();
+Assert(lanes.Distinct().Count() == 4, "New connections did not spread across hosts");
+foreach (int lane in lanes) routes.Release(lane, 786432, lane == 2 ? 15 : 60, true);
+int fast = routes.Acquire();
+Assert(fast == 2, "Single read missed the fastest host");
+routes.Release(fast, 786432, 20, false);
+int fallback = routes.Acquire();
+Assert(fallback != fast, "Failed host retained priority");
+routes.Release(fallback, 786432, 60, true);
+int recovered = 0;
+for (int i = 0; i < 512; i++)
+{
+    int lane = routes.Acquire();
+    if (lane == fast) recovered++;
+    routes.Release(lane, 786432, lane == fast ? 15 : 60, true);
+}
+Assert(recovered > 350, "Recovered host did not regain priority");
+Console.WriteLine("PASS CDN concurrency, latency selection, failure and recovery");
+
 var sessionPath = Path.Combine(Path.GetTempPath(), $"steamfs-test-{Guid.NewGuid():N}.bin");
 var store = new SessionStore(sessionPath);
 try
@@ -119,6 +141,7 @@ try
     throw new Exception("Short chunk accepted");
 }
 catch (InvalidDataException) { }
+Assert(faulty.Metrics.Waiting == 0, "Failed transfer retained a pending demand");
 Assert(lastBuffer![0] == 0, "Failed transfer retained content");
 await Check(faulty, file, 1, 1).WaitAsync(TimeSpan.FromSeconds(2));
 Console.WriteLine("PASS invalid manifest, short transfer, cleanup and retry");
@@ -133,8 +156,10 @@ var concurrent = new ChunkReader(async (chunk, data) =>
 });
 var reads = new ulong[] { 0UL, 1, 3, 5, 12, 13 }.Select(pos => Check(concurrent, file, pos, 1)).ToArray();
 Assert(downloads == 2, "Unbounded concurrent transfers");
+Assert(concurrent.Metrics.Waiting == 3, "Wait counters must include queued chunks and coalesce duplicates");
 gate.SetResult();
 await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(5));
+Assert(concurrent.Metrics.Waiting == 0, "Completed demand still pending");
 Assert(downloads == 3, "Duplicate in-flight download");
 Console.WriteLine("PASS coalescing and concurrency bound");
 
@@ -157,6 +182,7 @@ using (var scheduled = ChunkReader.Streaming(async (c, data) =>
     Assert(scheduled.Metrics.Promotions == 1 && scheduled.Metrics.Canceled == 2, "Prediction promotion or cancellation");
     var pendingRead = Check(scheduled, small, 32, 1);
     await Check(scheduled, small, 900, 1).WaitAsync(TimeSpan.FromSeconds(2));
+    Assert(scheduled.Metrics.Waiting == 1, "Promoted transfer missing from pending demand");
     release.SetResult();
     await pendingRead;
     Assert(touched[32] == 1 && !touched.ContainsKey(48) && !touched.ContainsKey(64), "Duplicate or stale download");
