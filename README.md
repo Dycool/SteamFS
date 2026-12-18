@@ -121,6 +121,8 @@ SteamFS keeps an SQLite database in `%LOCALAPPDATA%\SteamFS\overlays\<SteamID>\c
 
 ### Parallel reads
 
+See [Why cold launches leave bandwidth unused](docs/COLD_START_CONCURRENCY.md) for a worked example, measured concurrency and the 60-second launch target.
+
 The default reader learns from live requests without using game names, executable formats or saved history. It recognizes scans and repeating byte strides, resolves predictions against actual manifest boundaries, and shortens its window after a seek. Demand misses go to the front of the scheduler. When the game asks for a prediction in progress, SteamFS shares the transfer. Queued predictions can be promoted or dropped. Speculation leaves up to two transfer slots available for demand.
 
 The log groups elapsed time with outstanding demand by the number of unique chunks pending (one, two to three, or four and above). It counts a shared transfer once and includes queue time. This helps distinguish a shallow request stream from a saturated scheduler.
