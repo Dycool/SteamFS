@@ -226,8 +226,14 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     ));
     let view = Arc::downgrade(&fs);
     let closing = fs.closing.clone();
-    if let (Some(a), Some(d)) = (app, depot) {
-        fs.load(a, "", Some(d))?;
+    if let Some(id) = app {
+        // With indefinite file-info caching Windows may keep the first volume
+        // size until a write. Publish single-game sizes before mounting.
+        if let Some(depot) = depot {
+            fs.load(id, "", Some(depot))?;
+        } else {
+            fs.inspect(&volume::folder(id, "App"))?;
+        }
     }
     let mut params = VolumeParams::new();
     params
