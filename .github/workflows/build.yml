@@ -40,15 +40,14 @@ jobs:
       - run: cargo build --locked --release --bins
       - name: Package portable app
         run: |
-          ./target/release/steamfs-cli.exe
-          if ($LASTEXITCODE) { throw 'CLI failed' }
-          Compress-Archive -Path target/release/steamfs.exe,target/release/steamfs-cli.exe,LICENSE,README.md -DestinationPath SteamFS-windows-x64.zip
-          $hash = (Get-FileHash SteamFS-windows-x64.zip -Algorithm SHA256).Hash
-          "$hash  SteamFS-windows-x64.zip" | Set-Content -Encoding ascii SteamFS-windows-x64.zip.sha256
+          $help = ./target/release/steamfs.exe --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch 'library S:') { throw 'CLI failed' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -LiteralPath target/release/steamfs.exe -Destination dist/SteamFS.exe
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: SteamFS-windows-x64
-          path: SteamFS-windows-x64.zip*
+          path: dist/SteamFS.exe
           if-no-files-found: error
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -63,4 +62,7 @@ jobs:
       - name: Publish tagged Windows build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease SteamFS-windows-x64.zip SteamFS-windows-x64.zip.sha256
+        run: |
+          zip -j SteamFS-windows-x64.zip SteamFS.exe
+          sha256sum SteamFS-windows-x64.zip > SteamFS-windows-x64.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease SteamFS-windows-x64.zip SteamFS-windows-x64.zip.sha256

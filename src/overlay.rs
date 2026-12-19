@@ -88,6 +88,16 @@ impl Overlay {
     pub fn free_space(&self) -> u64 {
         fs2::available_space(&self.root).unwrap_or_default()
     }
+    pub fn has_changes(&self, app: u32) -> bool {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE app=?1)",
+                [app],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
+    }
     pub fn rows(&self, app: u32) -> Result<Vec<Row>> {
         let db = self.db.lock();
         let mut q=db.prepare("SELECT path,kind,source,hash,base,size,time FROM files WHERE app=? ORDER BY length(path)")?;

@@ -9,7 +9,7 @@
 
 **Browse your Steam library on a virtual drive and stream game data directly from Steam.** SteamFS hosts no game files. The Rust desktop app and CLI share the same reader and local write overlay.
 
-- 🎮 **Virtual library** — open a game's `Files` folder to load its authorized Windows manifests.
+- 🎮 **Virtual library** — open a game’s `Files` folder in Explorer or use **Folder** in the library.
 - ⚡ **Parallel reads** — fetch SteamPipe chunks on demand and predict upcoming reads in RAM.
 - 📊 **Live dashboard** — see transfer speed, memory, prediction hits, latency and errors.
 - 💾 **Local writes** — persist changes made in game folders without copying entire remote files.
@@ -18,11 +18,11 @@
 
 ## 🚀 Quick start
 
-1. Download the **SteamFS-windows-x64** artifact from a successful [Windows build](https://github.com/Dycool/SteamFS/actions/workflows/build.yml). GitHub requires sign-in for Actions downloads. Tagged previews appear under [Releases](https://github.com/Dycool/SteamFS/releases). Extract the ZIP into a writable folder.
-2. Run **SteamFS.exe**. If prompted, install [WinFsp](https://winfsp.dev/rel/) and click **Check again**. SteamFS checks for the registered driver and copies the installed x64 runtime next to the executable on first mount.
+1. Download the **SteamFS-windows-x64** artifact from a successful [Windows build](https://github.com/Dycool/SteamFS/actions/workflows/build.yml). GitHub requires sign-in for Actions downloads. Tagged previews appear under [Releases](https://github.com/Dycool/SteamFS/releases). Extract the single **SteamFS.exe** from the ZIP.
+2. Run **SteamFS.exe**. If prompted, install [WinFsp](https://winfsp.dev/rel/) and click **Check again**. SteamFS loads the installed x64 runtime directly from the registered WinFsp folder. The Windows driver remains a separate prerequisite.
 3. Click **Sign in with Steam**. Scan the private QR code with Steam Guard and approve the SteamFS sign-in. Signing in leaves the drive unmounted.
-4. Choose a free drive letter, RAM ceiling and read predictor. Click **Mount library**. Future mounts use your saved login.
-5. Open **Library** and search by title or App ID. Select a game to check its manifests and any restricted depots. Selecting a game does not pre-download its files. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
+4. Choose a free drive letter and RAM ceiling. Click **Mount library**. Future mounts use your saved login.
+5. Open **Library** and search by title or App ID. Click **Folder** to browse the game directly. Select the title to check its manifests and any restricted depots. Selecting a game does not pre-download its files. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
 6. You can also use **Open in Explorer** to launch a compatible executable inside `S:\Title [AppID]\Files\`. The separate **Play via Steam** shortcut sends the ID to the desktop Steam client. Steam can choose an installed copy or prompt to install. SteamFS does not register games as installed.
 7. Close games and open files before selecting **Unmount drive**. SteamFS waits for the process it started directly. A launcher may exit before the game it starts, so close those games separately. The temporary reader window is released. Local writes survive.
 
@@ -41,9 +41,17 @@ If you revoke SteamFS access in Steam, SteamFS detects it when Steam reports the
 
 A saved login belongs to the Windows user and persists independently of the Steam desktop account. SteamFS protects its own account name and refresh token with Windows DPAPI in `%LOCALAPPDATA%\SteamFS\session.bin`. Programs running as that user may be able to decrypt it. **Forget** removes the local session. Revoke access separately in Steam if needed. SteamFS does not import the desktop client's login tokens.
 
+## Browsing and drive size
+
+SteamFS asks Steam for game information in batches and prepares directory listings in the background. Opening a folder jumps ahead of the remaining queue. A first visit can still wait for Steam. The dashboard shows indexing progress. Some titles have no accessible Windows depots and their folders can be empty.
+
+- Windows **used space** represents the logical size of the mounted games. It starts with estimates from Steam and updates as SteamFS verifies each game's accessible manifests, removes overlapping paths and applies local changes. **Free space** reflects the local disk available for writes. Windows shows their sum as capacity.
+- A compressed per-account directory index under `%LOCALAPPDATA%\SteamFS\metadata` stores file names, sizes, directory flags and manifest IDs. It contains no file contents, chunk tables, keys or tokens. SteamFS checks ownership and manifest versions on each mount, rechecks partial listings, and requests fresh authorization before accessing file data. An updated game replaces its old index. You can delete the metadata folder while unmounted to rebuild it.
+- Opening a file for data or launching a game still requires the live manifest. SteamFS downloads chunks only for reads and their predictions. Explorer previews and antivirus software can trigger reads.
+
 ## How storage works
 
-A small read can require a complete encrypted, compressed SteamPipe chunk. SteamFS shares in-flight requests, verifies decoded lengths, checksums and manifest chunk IDs, and copies only requested ranges. The default predictor looks one chunk ahead. **On demand only** turns off speculative reads. The RAM window adjusts to available memory, with a configurable ceiling from 32 MiB to 8 GiB. This limit covers the reader's budget. Windows caching, paging, network buffers, the game and other process allocations are separate.
+A small read can require a complete encrypted, compressed SteamPipe chunk. SteamFS shares in-flight requests, verifies decoded lengths, checksums and manifest chunk IDs, and copies only requested ranges. Automatic read prediction starts with nearby chunks, follows sequential streams or repeating strides and backs off on unrelated jumps. The RAM window adjusts to available memory, with a configurable ceiling from 32 MiB to 8 GiB. This limit covers the reader's budget. Windows caching, paging, network buffers, the game and other process allocations are separate.
 
 SteamFS has no SSD download cache. The only installed-game comparison is an opt-in test. App writes under `Files` go into a per-profile SQLite database in `%LOCALAPPDATA%\SteamFS\overlays`. Treat that directory as save data. Back it up while unmounted. A changed base manifest can prevent reuse of partial changes. SteamFS refuses to combine those changes with mismatched content.
 
@@ -56,13 +64,13 @@ SteamFS has no SSD download cache. The only installed-game comparison is an opt-
 
 ## Command line
 
-Use `steamfs-cli.exe` for terminal output. Run one mount per process. Stop with Ctrl+C or run the unmount command in another terminal.
+Run `SteamFS.exe` without arguments for the dashboard. The same executable accepts CLI commands. Use `--help` for syntax and `--license` for the embedded license. In PowerShell, pipe output to `Out-Host` to wait for a long-running GUI executable. QR login requires a private terminal with direct output. Run one mount per process. Stop with Ctrl+C or run the unmount command in another terminal.
 
 ```powershell
-.\steamfs-cli.exe login
-.\steamfs-cli.exe library S:
-.\steamfs-cli.exe unmount S:
-.\steamfs-cli.exe logout
+.\SteamFS.exe login
+.\SteamFS.exe library S: | Out-Host
+.\SteamFS.exe unmount S:
+.\SteamFS.exe logout
 ```
 
 | Command | Behavior |
@@ -72,7 +80,7 @@ Use `steamfs-cli.exe` for terminal output. Run one mount per process. Stop with 
 | `mount 730 2347770 U:` | Single read-only depot at the root |
 | `check-game 730 U:` or `check 730 2347770 U:` | Mount read-only, sample 4 KiB and unmount |
 
-Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32–8192), `STEAMFS_TRANSFERS` (2–16), `STEAMFS_READ_MODE` (NextChunk, MultiStream, Adaptive, Demand, Scan, Leap, Tap, Juice or Fixed) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
+Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32–8192), `STEAMFS_TRANSFERS` (2–16), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
 
 ## Build
 
@@ -83,6 +91,8 @@ cargo test --locked --release
 cargo build --locked --release --bins
 .\target\release\steamfs.exe
 ```
+
+With an authenticated library mounted, run `./tests/folders.ps1 -Drive S: -Passes 2` in PowerShell to time each game's immediate `Files` listing. Add `-Csv results.csv` for per-game counts, errors and timings. For a recursive size check, set `$env:STEAMFS_LIBRARY_ROOT = 'S:\'` and run `cargo test --release --test folders -- --ignored --nocapture`. These tests do not read game contents.
 
 GitHub Actions runs formatting, Clippy, tests and a Windows build on pushes to main and pull requests. A pushed `v*` tag also publishes a prerelease ZIP and SHA-256 checksum. Builds are unsigned.
 

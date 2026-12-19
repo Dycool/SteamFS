@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    Auto,
     Demand,
     NextChunk,
     MultiStream,
@@ -16,6 +17,7 @@ pub enum Mode {
 impl Mode {
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
             "demand" => Self::Demand,
             "nextchunk" | "obl" => Self::NextChunk,
             "multistream" => Self::MultiStream,
@@ -107,6 +109,15 @@ impl Pattern {
         useful: bool,
     ) -> Ahead {
         use Ahead::*;
+        // Start with one neighbour for isolated reads. Grow on proven streams,
+        // follow a stride when one emerges, and back off on unrelated jumps.
+        if mode == Mode::Auto {
+            return match self.observe(Mode::MultiStream, offset, len, first, last, useful) {
+                Next(0) if self.steps.len() < 4 => Next(1),
+                Next(n) => Next(n.min(6)),
+                stride => stride,
+            };
+        }
         match mode {
             Mode::Demand => return Next(0),
             Mode::NextChunk => return Next(1),

@@ -1,5 +1,4 @@
 use crate::{
-    predict::Mode,
     reader::{MIB, Stats},
     steam,
 };
@@ -35,7 +34,6 @@ pub struct Control {
     pub stop: Arc<AtomicBool>,
     pub cap: usize,
     pub connection: Option<crate::Connection>,
-    pub mode: Mode,
 }
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
 const INK: Color32 = Color32::from_rgb(10, 17, 29);
@@ -116,7 +114,6 @@ struct Desktop {
     connection: Option<crate::Connection>,
     drive: char,
     cap: usize,
-    mode: Mode,
     stats: Stats,
     uptime: Duration,
     speed: VecDeque<f32>,
@@ -201,7 +198,6 @@ impl Desktop {
             connection: None,
             drive: 'S',
             cap: 8192,
-            mode: Mode::NextChunk,
             stats: Stats::default(),
             uptime: Duration::ZERO,
             speed: VecDeque::new(),
@@ -237,7 +233,6 @@ impl Desktop {
             stop: self.stop.clone(),
             cap: self.cap,
             connection: self.connection.take(),
-            mode: self.mode,
         };
         let args = if sign_in {
             vec!["login".into()]
@@ -401,26 +396,16 @@ impl Desktop {
                         ui.selectable_value(&mut self.cap, size, memory(size));
                     }
                 });
-            ui.label(hint("Read prediction"));
-            ComboBox::from_id_salt("mode")
-                .width(242.)
-                .selected_text(label(self.mode))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        Mode::NextChunk,
-                        Mode::MultiStream,
-                        Mode::Adaptive,
-                        Mode::Demand,
-                        Mode::Scan,
-                        Mode::Leap,
-                        Mode::Tap,
-                        Mode::Juice,
-                        Mode::Fixed,
-                    ] {
-                        ui.selectable_value(&mut self.mode, mode, label(mode));
-                    }
-                });
         });
+        if let Some((bytes, ready, total)) = self.library.usage() {
+            ui.label(hint("Library size"));
+            ui.label(title(format!("{:.2} GiB", bytes as f64 / 1073741824.), 18.));
+            ui.label(hint(if ready == total {
+                "Indexed all folders".into()
+            } else {
+                format!("{ready} of {total} indexed · estimated")
+            }));
+        }
         ui.add_space(7.);
         let action = match self.phase {
             Phase::Idle => "Mount library",
@@ -594,19 +579,6 @@ fn memory(mib: usize) -> String {
         format!("{} GiB", mib / 1024)
     } else {
         format!("{mib} MiB")
-    }
-}
-fn label(m: Mode) -> &'static str {
-    match m {
-        Mode::Demand => "On demand only",
-        Mode::NextChunk => "Next chunk",
-        Mode::MultiStream => "Multiple streams",
-        Mode::Adaptive => "Adaptive",
-        Mode::Scan => "Scan",
-        Mode::Leap => "Majority stride",
-        Mode::Tap => "Parallel streams",
-        Mode::Juice => "Dual stream",
-        Mode::Fixed => "Fixed depth",
     }
 }
 impl eframe::App for Desktop {
@@ -874,6 +846,11 @@ impl Desktop {
                     "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos",
                     "https://github.com/winfsp/winfsp",
                 );
+                ui.collapsing("SteamFS license", |ui| {
+                    ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                        ui.label(include_str!("../LICENSE"));
+                    });
+                });
                 if ui.button("Close").clicked() {
                     self.about = false;
                 }
@@ -1055,6 +1032,7 @@ mod tests {
                     }
                 }
                 assert_eq!(labels.contains_key("Download WinFsp"), !driver);
+                assert!(!labels.contains_key("Read prediction"));
                 assert!(labels.contains_key(if saved {
                     "Sign in again"
                 } else {
@@ -1065,7 +1043,7 @@ mod tests {
                     labels.get("Steam account"),
                     labels.get("Download activity"),
                 ) {
-                    assert!(mount.top() > header.bottom() + 200. && mount.right() < chart.left());
+                    assert!(mount.top() > header.bottom() + 150. && mount.right() < chart.left());
                     assert!(chart.right() < 956.);
                     if driver {
                         assert!(labels.get("Open in Explorer").unwrap().bottom() < 684.);

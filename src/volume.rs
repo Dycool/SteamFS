@@ -18,6 +18,19 @@ use tokio::runtime::Handle;
 use windows::Win32::Foundation::*;
 use winfsp::{FspError, Result, U16CStr, filesystem::*};
 
+mod index;
+use index::{Index, List};
+fn manifest_path(f: &steamwire::cdn::FileData) -> Option<(String, bool)> {
+    let relative = f.file_name.replace('/', r"\");
+    if !clean(&relative)
+        || f.flags.contains(EDepotFileFlag::Symlink)
+        || f.link_target.as_ref().is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    Some((relative, f.flags.contains(EDepotFileFlag::Directory)))
+}
+
 type Node = Arc<RwLock<Item>>;
 type Tree = BTreeMap<String, Node>;
 static IDS: AtomicU64 = AtomicU64::new(1);
@@ -120,6 +133,7 @@ pub(crate) struct Details {
 
 #[derive(Default)]
 struct LoadState {
+    index: Option<Arc<Index>>,
     ready: Option<Arc<Details>>,
     failure: Option<(std::time::Instant, String)>,
 }
@@ -141,6 +155,7 @@ impl LoadState {
             Ok(details) => {
                 let value = Arc::new(details);
                 self.ready = Some(value.clone());
+                self.index = None;
                 self.failure = None;
                 Ok(value)
             }
@@ -158,11 +173,15 @@ struct Root {
 }
 pub struct Volume {
     runtime: Handle,
+    browsing: std::sync::atomic::AtomicBool,
+    pub index_stop: tokio::sync::watch::Sender<bool>,
     session: Arc<Session>,
     reader: Arc<Reader>,
     overlay: Option<Overlay>,
     tree: RwLock<Tree>,
     roots: HashMap<String, Root>,
+    sizes: parking_lot::Mutex<HashMap<u32, (u64, bool)>>,
+    recent: parking_lot::Mutex<std::collections::VecDeque<(u32, Arc<List>)>>,
     // A GUI launch keeps this lease until the direct child exits. CLI
     // unmount cannot detach the drive between validation and process start.
     pub closing: Arc<tokio::sync::Mutex<bool>>,
@@ -205,20 +224,207 @@ impl Volume {
         }
         Self {
             runtime,
+            browsing: Default::default(),
+            index_stop: tokio::sync::watch::channel(false).0,
             session,
             reader,
             overlay,
             tree: RwLock::new(tree),
             roots,
+            sizes: Default::default(),
+            recent: Default::default(),
             closing: Default::default(),
         }
+    }
+    pub fn usage(&self) -> (u64, usize, usize) {
+        let sizes = self.sizes.lock();
+        (
+            sizes
+                .values()
+                .fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes)),
+            sizes.values().filter(|(_, done)| *done).count(),
+            self.roots.len(),
+        )
+    }
+    fn resize(&self, app: u32, old: u64, new: u64) {
+        if old != new {
+            let mut sizes = self.sizes.lock();
+            let size = &mut sizes.entry(app).or_default().0;
+            *size = size.saturating_sub(old).saturating_add(new);
+        }
+    }
+    pub fn start_index(
+        self: &Arc<Self>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        use futures::{StreamExt, stream};
+        self.browsing.store(true, Ordering::Relaxed);
+        let fs = self.clone();
+        self.runtime.spawn(async move {
+            let mut dirs = fs.roots.keys().cloned().collect::<Vec<_>>();
+            dirs.sort();
+            let ids = dirs.iter().map(|dir| fs.roots[dir].app).collect::<Vec<_>>();
+            let work = async {
+                stream::iter(ids.chunks(32).map(<[_]>::to_vec).collect::<Vec<_>>())
+                    .for_each_concurrent(3, |batch| {
+                        let fs = fs.clone();
+                        async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(12),
+                                fs.session.prime(&batch),
+                            )
+                            .await;
+                            let mut sizes = fs.sizes.lock();
+                            for app in batch {
+                                if let Some(size) = fs.session.estimate(app) {
+                                    sizes.entry(app).or_insert((size, false));
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                // Limit concurrent manifest decoding. WinFsp requests can jump
+                // straight to any other game without waiting behind this queue.
+                stream::iter(dirs)
+                    .for_each_concurrent(4, |dir| {
+                        let fs = fs.clone();
+                        let stop = stop.clone();
+                        async move {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if !stop.load(Ordering::Relaxed) && fs.session.connected() {
+                                    let root = &fs.roots[&dir];
+                                    if let Err(e) = fs.index(root) {
+                                        eprintln!("Folder index {}: {e}", root.app);
+                                    }
+                                }
+                            })
+                            .await;
+                        }
+                    })
+                    .await;
+                let (size, done, count) = fs.usage();
+                println!("Folder index {done}/{count}, {size} bytes");
+                Ok(())
+            };
+            let _ = crate::steam::while_signed_in(&fs.session.status, work).await;
+        })
+    }
+    fn index(&self, root: &Root) -> anyhow::Result<Option<Arc<Index>>> {
+        if !self.browsing.load(Ordering::Relaxed) {
+            self.ensure_loaded(root)?;
+            return Ok(None);
+        }
+        let mut state = root.loaded.lock();
+        if state.ready.is_some() {
+            return Ok(None);
+        }
+        if let Some(index) = &state.index {
+            return Ok(Some(index.clone()));
+        }
+        if let Some((at, message)) = &state.failure
+            && at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            anyhow::bail!("{message}");
+        }
+        // Modified games require base hashes and the actual overlay merge.
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|db| db.has_changes(root.app))
+        {
+            state.get(|| self.load(root.app, &root.prefix, None))?;
+            return Ok(None);
+        }
+        let result = self.build_index(root.app);
+        match result {
+            Ok(index) => {
+                let index = Arc::new(index);
+                self.sizes.lock().insert(root.app, (index.bytes, true));
+                state.index = Some(index.clone());
+                state.failure = None;
+                Ok(Some(index))
+            }
+            Err(e) => {
+                state.failure = Some((std::time::Instant::now(), e.to_string()));
+                Err(e)
+            }
+        }
+    }
+    fn build_index(&self, app: u32) -> anyhow::Result<Index> {
+        let path = crate::steam::home()?
+            .join("metadata")
+            .join(&self.session.profile)
+            .join(format!("{app}.idx"));
+        let work = async {
+            // The account's owned-games list and the ordered public manifest set
+            // are fresh this mount. Reuse complete listings without issuing a
+            // key request per depot. Incomplete sets still need reauthorization.
+            // Data handles always take the full Session::load path.
+            if let Some(version) = self.session.version(app)
+                && let Ok(index) = Index::read(&path, &version)
+            {
+                return Ok(index);
+            }
+            let access = match self.session.authorize(app, None).await {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<steamwire::Error>(),
+                        Some(steamwire::Error::Timeout)
+                    ) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    self.session.authorize(app, None).await?
+                }
+                result => result?,
+            };
+            let version = access.version();
+            if let Ok(index) = Index::read(&path, &version) {
+                return Ok(index);
+            }
+            let list = List::from_content(access.download().await?)?;
+            Index::new(&path, version, list)
+        };
+        let mut stop = self.index_stop.subscribe();
+        self.runtime.block_on(async{
+            tokio::select!{
+                _=stop.wait_for(|x|*x)=>anyhow::bail!("Drive unmounting"),
+                result=tokio::time::timeout(std::time::Duration::from_secs(42),crate::steam::while_signed_in(&self.session.status,work))=>result.context("Steam folder lookup timed out")?
+            }
+        })
+    }
+    fn root_for<'a>(&self, p: &'a str) -> Option<(&Root, &'a str)> {
+        let (game, part) = p.split_once('\\')?;
+        let root = self.roots.get(&key(game))?;
+        let (files, relative) = part.split_once('\\').unwrap_or((part, ""));
+        files
+            .eq_ignore_ascii_case("Files")
+            .then_some((root, relative))
+    }
+    fn subtree(&self, app: u32, index: &Index) -> anyhow::Result<Arc<List>> {
+        if let Some((_, list)) = self.recent.lock().iter().find(|(id, _)| *id == app) {
+            return Ok(list.clone());
+        }
+        let list = index.full()?;
+        let mut recent = self.recent.lock();
+        recent.retain(|(id, _)| *id != app);
+        if recent.len() >= 3 {
+            recent.pop_front();
+        }
+        recent.push_back((app, list.clone()));
+        Ok(list)
     }
     pub fn load(&self, app: u32, prefix: &str, only: Option<u32>) -> anyhow::Result<Details> {
         let crate::steam::Content {
             depots,
             restricted,
             executables,
-        } = self.runtime.block_on(self.session.load(app, only))?;
+        } = self.runtime.block_on(async{
+            let mut stop=self.index_stop.subscribe();
+            tokio::select!{
+                _=stop.wait_for(|x|*x)=>anyhow::bail!("Drive unmounting"),
+                result=tokio::time::timeout(std::time::Duration::from_secs(45),self.session.load(app,only))=>result.context("Steam manifest request timed out")?
+            }
+        })?;
         let mut map = Tree::new();
         let full = |relative: &str| {
             if prefix.is_empty() {
@@ -229,14 +435,9 @@ impl Volume {
         };
         for (depot, manifest) in depots {
             for f in manifest.files {
-                let relative = f.file_name.replace('/', r"\");
-                if !clean(&relative)
-                    || f.flags.contains(EDepotFileFlag::Symlink)
-                    || f.link_target.as_ref().is_some_and(|p| !p.is_empty())
-                {
+                let Some((relative, is_dir)) = manifest_path(&f) else {
                     continue;
-                }
-                let is_dir = f.flags.contains(EDepotFileFlag::Directory);
+                };
                 let mut dir = if is_dir {
                     relative.as_str()
                 } else {
@@ -272,7 +473,11 @@ impl Volume {
         }
         if let Some(db) = &self.overlay {
             let rows = db.rows(app)?;
-            let original = map.clone();
+            let original = if rows.is_empty() {
+                Tree::new()
+            } else {
+                map.clone()
+            };
             for r in rows {
                 ensure!(
                     clean(&r.path) && r.base <= r.size && (-1..=1).contains(&r.kind),
@@ -304,8 +509,9 @@ impl Volume {
                 }
                 map.insert(key(&p), node);
             }
+            let parent_key = key(prefix);
             for p in map.keys() {
-                if parent(p) != key(prefix) {
+                if parent(p) != parent_key {
                     ensure!(
                         map.get(parent(p)).is_some_and(|n| n.read().row.kind == 1),
                         "Overlay directory conflict"
@@ -332,7 +538,9 @@ impl Volume {
                 }
             }
         }
-        self.tree.write().extend(map);
+        let mut tree = self.tree.write();
+        self.sizes.lock().insert(app, (details.size, true));
+        tree.extend(map);
         Ok(details)
     }
     fn ensure_loaded(&self, root: &Root) -> anyhow::Result<Arc<Details>> {
@@ -368,14 +576,9 @@ impl Volume {
         Ok(())
     }
     fn resolve(&self, p: &str) -> Result<()> {
-        let Some(root) = self.roots.get(&key(p.split('\\').next().unwrap_or(""))) else {
-            return Ok(());
-        };
-        let k = key(p);
-        if k != key(&root.prefix) && !k.starts_with(&format!("{}\\", key(&root.prefix))) {
-            return Ok(());
+        if let Some((root, _)) = self.root_for(p) {
+            self.ensure_loaded(root).map_err(io)?;
         }
-        self.ensure_loaded(root).map_err(io)?;
         Ok(())
     }
     fn lookup(&self, p: &str) -> Result<Node> {
@@ -387,6 +590,32 @@ impl Volume {
             .get(&key(p))
             .cloned()
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND.into())
+    }
+    // Directory traversal and attribute probes do not need chunk tables.
+    // Never use a listing-only handle to read, execute or modify a file.
+    fn browse(&self, p: &str, access: u32) -> Result<Node> {
+        if let Some((root, rel)) = self.root_for(p)
+            && !rel.is_empty()
+            && let Some(index) = self.index(root).map_err(io)?
+        {
+            let full;
+            let list = if rel.contains('\\') {
+                full = self.subtree(root.app, &index).map_err(io)?;
+                &*full
+            } else {
+                &index.top
+            };
+            let entry = list.0.get(&key(rel)).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let attributes = 0x0012_0088; // synchronize, read control, attributes and EA
+            if access & !(attributes | if entry.dir { 0x21 } else { 0 }) == 0 {
+                let mut row = Row::empty(0, String::new(), i32::from(entry.dir));
+                row.size = entry.size;
+                let node = item(&format!(r"{}\{}", root.prefix, entry.path), row);
+                node.write().id = entry.id;
+                return Ok(node);
+            }
+        }
+        self.lookup(p)
     }
     fn db(&self) -> Result<&Overlay> {
         self.overlay
@@ -405,6 +634,7 @@ impl Volume {
         self.db()?
             .update(&row, write.map_or(size, |w| w.0), write.map(|w| w.1))
             .map_err(io)?;
+        self.resize(row.app, f.row.size, row.size);
         f.row = row;
         f.modified = true;
         Ok(())
@@ -433,6 +663,35 @@ fn has_children(map: &Tree, k: &str) -> bool {
         .is_some_and(|(p, _)| p.starts_with(&prefix))
 }
 
+// Seek past descendant ranges rather than walking every file under a game
+// for each parent query. Resume strictly after the last returned name.
+fn children<T>(
+    map: &BTreeMap<String, T>,
+    folder: &str,
+    marker: &str,
+    mut visit: impl FnMut(&T) -> Result<bool>,
+) -> Result<bool> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}\\")
+    };
+    let mut iter = map.range((Excluded(format!("{prefix}{marker}")), Unbounded));
+    while let Some((path, node)) = iter.next() {
+        let Some(rel) = path.strip_prefix(&prefix) else {
+            break;
+        };
+        if let Some((first, _)) = rel.split_once('\\') {
+            // ']' is the byte immediately following '\'. Include the boundary
+            // itself since it may be a valid sibling name.
+            iter = map.range(format!("{prefix}{first}]")..);
+        } else if !visit(node)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 pub struct Drive(pub Arc<Volume>);
 impl std::ops::Deref for Drive {
     type Target = Volume;
@@ -448,7 +707,7 @@ impl FileSystemContext for Drive {
         _: Option<&mut [c_void]>,
         _: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
-        let node = self.lookup(&path(n)?)?;
+        let node = self.browse(&path(n)?, 0)?;
         let attributes = node.read().info().file_attributes;
         Ok(FileSecurity {
             attributes,
@@ -460,7 +719,7 @@ impl FileSystemContext for Drive {
         Ok(0)
     }
     fn open(&self, n: &U16CStr, _: u32, access: u32, info: &mut OpenFileInfo) -> Result<Node> {
-        let node = self.lookup(&path(n)?)?;
+        let node = self.browse(&path(n)?, access)?;
         if self.overlay.is_none() && access & 0x10006 != 0 {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
@@ -481,13 +740,7 @@ impl FileSystemContext for Drive {
     fn get_volume_info(&self, out: &mut VolumeInfo) -> Result<()> {
         out.set_volume_label("SteamFS");
         out.free_size = self.overlay.as_ref().map_or(0, Overlay::free_space);
-        out.total_size = out.free_size.saturating_add(
-            self.tree
-                .read()
-                .values()
-                .map(|entry| entry.read().row.size)
-                .fold(0, u64::saturating_add),
-        );
+        out.total_size = out.free_size.saturating_add(self.usage().0);
         Ok(())
     }
     fn read_directory(
@@ -498,35 +751,44 @@ impl FileSystemContext for Drive {
         buf: &mut [u8],
     ) -> Result<u32> {
         let dir = node.read().full.clone();
-        self.resolve(&dir)?;
         let marker = marker
             .inner_as_cstr()
             .map(|n| key(&n.to_string_lossy()))
             .unwrap_or_default();
-        let tree = self.tree.read();
-        let folder = key(&dir);
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{folder}\\")
-        };
         let mut pos = 0;
-        for (path, child) in tree.range(prefix.clone()..) {
-            if !path.starts_with(&prefix) {
-                break;
-            }
-            if path.is_empty() || parent(path) != folder || name(path) <= marker.as_str() {
-                continue;
-            }
-            let f = child.read();
+        let mut add = |file: &str, info: FileInfo| -> Result<bool> {
             let mut entry = DirInfo::<255>::new();
-            entry.set_name(name(&f.full))?;
-            *entry.file_info_mut() = f.info();
-            if !entry.append_to_buffer(buf, &mut pos) {
-                return Ok(pos);
-            }
+            entry.set_name(name(file))?;
+            *entry.file_info_mut() = info;
+            Ok(entry.append_to_buffer(buf, &mut pos))
+        };
+        let complete = if let Some((root, rel)) = self.root_for(&dir)
+            && let Some(index) = self.index(root).map_err(io)?
+        {
+            let full;
+            let list = if rel.is_empty() {
+                &index.top
+            } else {
+                full = self.subtree(root.app, &index).map_err(io)?;
+                &*full
+            };
+            let mut info = node.read().info();
+            children(&list.0, &key(rel), &marker, |child| {
+                info.file_attributes = if child.dir { 16 } else { 32 };
+                info.file_size = child.size;
+                info.allocation_size = child.size.next_multiple_of(4096);
+                info.index_number = child.id;
+                add(&child.path, info.clone())
+            })?
+        } else {
+            children(&self.tree.read(), &key(&dir), &marker, |child| {
+                let f = child.read();
+                add(&f.full, f.info())
+            })?
+        };
+        if complete {
+            DirInfo::<255>::finalize_buffer(buf, &mut pos);
         }
-        DirInfo::<255>::finalize_buffer(buf, &mut pos);
         Ok(pos)
     }
     fn read(&self, node: &Node, buf: &mut [u8], offset: u64) -> Result<u32> {
@@ -549,6 +811,9 @@ impl FileSystemContext for Drive {
         if let Some(link) = &f.link {
             buf.copy_from_slice(&link[offset as usize..offset as usize + n]);
             return Ok(n as u32);
+        }
+        if r.app == 0 {
+            return Err(STATUS_ACCESS_DENIED.into());
         }
         let end = offset + n as u64;
         let ranges = if f.modified {
@@ -730,6 +995,7 @@ impl FileSystemContext for Drive {
         }
         if db.remove(&f.row, None).map_err(io).is_ok() {
             tree.remove(&k);
+            self.resize(f.row.app, f.row.size, 0);
             f.removed = true
         }
     }
@@ -759,6 +1025,7 @@ impl FileSystemContext for Drive {
         r.path = rel;
         self.db()?.remove(&f.row, Some(&r)).map_err(io)?;
         if let Some(v) = victim.as_mut() {
+            self.resize(v.row.app, v.row.size, 0);
             v.removed = true;
         }
         tree.remove(&old);
@@ -772,6 +1039,44 @@ impl FileSystemContext for Drive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_pages_skip_subtrees_without_losing_siblings() {
+        let map = [
+            "",
+            "A",
+            "A.B",
+            r"A\1",
+            r"A\2",
+            r"A\Z\child",
+            "A]",
+            "AB",
+            "B",
+        ]
+        .into_iter()
+        .map(|p| (p.to_owned(), p))
+        .collect();
+        let mut got = Vec::new();
+        children(&map, "", "", |s| {
+            got.push(*s);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(got, ["A", "A.B", "AB", "A]", "B"]);
+        got.clear();
+        children(&map, "", "A.B", |s| {
+            got.push(*s);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(got, ["AB", "A]", "B"]);
+        got.clear();
+        children(&map, "A", "1", |s| {
+            got.push(*s);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(got, [r"A\2"]);
+    }
     #[test]
     fn manifest_failure_can_recover() {
         let mut state = LoadState::default();

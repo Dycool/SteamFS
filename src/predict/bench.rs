@@ -131,6 +131,7 @@ fn compare_policies() {
     for (label, trace) in traces {
         let cap = if label == "repeat" { 16 } else { 1024 };
         for name in [
+            "Auto",
             "Demand",
             "NextChunk",
             "Adaptive",
@@ -145,6 +146,14 @@ fn compare_policies() {
         ] {
             let s = run(name, &trace, cap);
             assert!(s.early <= s.matched && s.matched <= s.issued);
+            if name == "Auto" {
+                match label {
+                    "sequential" | "two" | "four" | "reordered" => assert!(s.early >= 120),
+                    "noisy" => assert!(s.early >= 90),
+                    "random" => assert!(s.issued <= 8),
+                    _ => {}
+                }
+            }
             if name == "Demand" {
                 assert_eq!(s.issued, 0)
             }

@@ -7,6 +7,8 @@ license = "MIT"
 default-run = "steamfs"
 
 [dependencies]
+winsafe = {version = "0.0.29", features = ["kernel"]}
+flate2 = "1"
 tray-icon = {version = "0.21", default-features = false}
 eframe = { version = "0.34.1", default-features = false, features = ["default_fonts", "glow"] }
 fs2 = "0.4"

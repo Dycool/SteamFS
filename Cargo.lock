@@ -698,7 +698,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3869,6 +3869,7 @@ dependencies = [
  "anyhow",
  "ctrlc",
  "eframe",
+ "flate2",
  "fs2",
  "futures",
  "hex",
@@ -3892,6 +3893,7 @@ dependencies = [
  "winfsp",
  "winreg",
  "winresource",
+ "winsafe",
  "zeroize",
 ]
 
@@ -5314,6 +5316,12 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "version_check",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "writeable"

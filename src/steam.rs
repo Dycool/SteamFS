@@ -132,7 +132,102 @@ pub(crate) async fn while_signed_in<T>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Job {
+    id: u32,
+    gid: u64,
+    base: bool,
+    size: u64,
+}
+struct Plan {
+    jobs: Vec<Job>,
+    executables: Vec<String>,
+}
+impl Plan {
+    fn parse(appinfo: &KeyValue) -> Self {
+        let depots = &appinfo["depots"];
+        let executables = appinfo["config"]["launch"]
+            .children()
+            .iter()
+            .filter(|item| {
+                item["config"]["oslist"].as_str().is_none_or(|os| {
+                    os.is_empty()
+                        || os
+                            .split(',')
+                            .any(|v| v.trim().eq_ignore_ascii_case("windows"))
+                })
+            })
+            .filter_map(|item| {
+                item["executable"]
+                    .as_str()
+                    .map(|name| name.replace('/', "\\"))
+            })
+            .collect();
+        let mut jobs = Vec::new();
+        for entry in depots.children() {
+            let Ok(id) = entry.name.parse::<u32>() else {
+                continue;
+            };
+            if let Some(gid) = entry["manifests"]["public"]["gid"]
+                .as_u64()
+                .filter(|g| *g != 0)
+            {
+                jobs.push(Job {
+                    id,
+                    gid,
+                    base: base(entry),
+                    size: entry["manifests"]["public"]["size"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                })
+            }
+        }
+
+        Self { jobs, executables }
+    }
+}
+pub struct Access {
+    depots: Vec<(Arc<Depot>, u64)>,
+    restricted: usize,
+    executables: Vec<String>,
+}
+impl Access {
+    pub fn version(&self) -> Vec<(u32, u64)> {
+        self.depots.iter().map(|(d, gid)| (d.id, *gid)).collect()
+    }
+    pub async fn download(self) -> Result<Content> {
+        let mut loads = stream::iter(self.depots)
+            .map(|(depot, gid)| async move {
+                let code = depot
+                    .client
+                    .get_manifest_request_code(depot.id, depot.app, gid, None, None)
+                    .await?;
+                ensure!(code != 0, "Manifest access denied");
+                let manifest = depot.manifest(gid, code).await?;
+                println!(
+                    "App {} depot {} manifest {gid}, {} entries",
+                    depot.app,
+                    depot.id,
+                    manifest.files.len()
+                );
+                Ok::<_, anyhow::Error>((depot, manifest))
+            })
+            .buffered(4);
+        let mut depots = Vec::new();
+        while let Some(item) = loads.next().await {
+            depots.push(item?)
+        }
+        Ok(Content {
+            depots,
+            restricted: self.restricted,
+            executables: self.executables,
+        })
+    }
+}
 pub struct Session {
+    plans: parking_lot::RwLock<std::collections::HashMap<u32, Arc<Plan>>>,
+    servers: tokio::sync::OnceCell<Vec<Server>>,
+    cdn: CdnClient,
     pub status: Status,
     client: SteamClient,
     pub profile: String,
@@ -154,7 +249,7 @@ impl Session {
         };
         let remembered = if method == SignIn::Saved {
             Some(credentials(&path).inspect_err(|_| renew()).context(
-                "A saved SteamFS login is required. Sign in again or run steamfs-cli login.",
+                "A saved SteamFS login is required. Sign in again or run SteamFS.exe login.",
             )?)
         } else {
             None
@@ -222,7 +317,18 @@ impl Session {
             tmp.as_file().sync_all()?;
             tmp.persist(path)?;
         }
+        let http = reqwest::Client::builder()
+            .tls_backend_rustls()
+            .http1_only()
+            .tcp_nodelay(true)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let cdn = CdnClient::with_http_client(http);
         Ok(Self {
+            plans: Default::default(),
+            servers: Default::default(),
+            cdn,
             client,
             profile: id.to_string(),
             status,
@@ -253,67 +359,73 @@ impl Session {
             .collect())
     }
 
-    pub async fn load(&self, app: u32, only: Option<u32>) -> Result<Content> {
-        while_signed_in(&self.status, self.load_content(app, only)).await
-    }
-    async fn load_content(&self, app: u32, only: Option<u32>) -> Result<Content> {
-        let metadata = async {
-            let tokens = self.client.pics_get_access_tokens(&[app], &[]).await?;
-            let access_token = tokens
-                .app_access_tokens
-                .iter()
-                .find(|t| t.appid() == app)
-                .map_or(0, |t| t.access_token());
-            let info = self
-                .client
-                .pics_get_product_info(
-                    &[PicsRequest {
-                        id: app,
-                        access_token,
-                    }],
-                    &[],
-                )
-                .await?;
-            Ok::<_, steamwire::Error>(info)
-        };
-        // Server discovery is independent of the product info and depot keys.
-        let (info, mut servers) =
-            tokio::try_join!(metadata, self.client.get_servers_for_steam_pipe(None, None))?;
-        let appinfo = &info.apps.get(&app).context("No app info")?.key_values;
-        let depots = &appinfo["depots"];
-        let executables = appinfo["config"]["launch"]
-            .children()
+    // Batch the two Steam product-info round trips across many titles. Retain
+    // only the public manifest identities, logical sizes and Windows launch paths.
+    pub async fn prime(&self, apps: &[u32]) -> Result<()> {
+        let tokens = self.client.pics_get_access_tokens(apps, &[]).await?;
+        let requests: Vec<_> = apps
             .iter()
-            .filter(|item| {
-                item["config"]["oslist"].as_str().is_none_or(|os| {
-                    os.is_empty()
-                        || os
-                            .split(',')
-                            .any(|v| v.trim().eq_ignore_ascii_case("windows"))
-                })
-            })
-            .filter_map(|item| {
-                item["executable"]
-                    .as_str()
-                    .map(|name| name.replace('/', "\\"))
+            .map(|&id| PicsRequest {
+                id,
+                access_token: tokens
+                    .app_access_tokens
+                    .iter()
+                    .find(|t| t.appid() == id)
+                    .map_or(0, |t| t.access_token()),
             })
             .collect();
-        let mut jobs = Vec::new();
-        for entry in depots.children() {
-            let Ok(id) = entry.name.parse::<u32>() else {
-                continue;
-            };
-            if !only.map_or_else(|| base(entry), |n| n == id) {
-                continue;
-            }
-            if let Some(gid) = entry["manifests"]["public"]["gid"]
-                .as_u64()
-                .filter(|g| *g != 0)
-            {
-                jobs.push((id, gid))
-            }
+        let info = self.client.pics_get_product_info(&requests, &[]).await?;
+        for (id, app) in info.apps {
+            let plan = Arc::new(Plan::parse(&app.key_values));
+            self.plans.write().entry(id).or_insert(plan);
         }
-        ensure!(!jobs.is_empty(), "No matching public depots");
+        Ok(())
+    }
+    pub fn version(&self, app: u32) -> Option<Vec<(u32, u64)>> {
+        self.plans.read().get(&app).map(|p| {
+            p.jobs
+                .iter()
+                .filter(|j| j.base)
+                .map(|j| (j.id, j.gid))
+                .collect()
+        })
+    }
+    pub fn estimate(&self, app: u32) -> Option<u64> {
+        self.plans.read().get(&app).map(|p| {
+            p.jobs
+                .iter()
+                .filter(|j| j.base)
+                .fold(0u64, |sum, j| sum.saturating_add(j.size))
+        })
+    }
+    pub async fn load(&self, app: u32, only: Option<u32>) -> Result<Content> {
+        while_signed_in(&self.status, async {
+            let access = self.authorize(app, only).await?;
+            ensure!(!access.depots.is_empty(), "No accessible Windows depots");
+            access.download().await
+        })
+        .await
+    }
+    pub async fn authorize(&self, app: u32, only: Option<u32>) -> Result<Access> {
+        let metadata = async {
+            if !self.plans.read().contains_key(&app) {
+                self.prime(&[app]).await?;
+            }
+            self.plans.read().get(&app).cloned().context("No app info")
+        };
+        let discovery = self.servers.get_or_try_init(|| async {
+            let servers = self.client.get_servers_for_steam_pipe(None, None).await?;
+            ensure!(!servers.is_empty(), "No content servers");
+            Ok::<_, anyhow::Error>(servers)
+        });
+        let (plan, servers) = tokio::try_join!(metadata, discovery)?;
+        let jobs: Vec<_> = plan
+            .jobs
+            .iter()
+            .filter(|j| only.map_or(j.base, |id| j.id == id))
+            .map(|j| (j.id, j.gid))
+            .collect();
+        let mut servers = servers.clone();
         let requested = jobs.len();
         servers.retain(|s| {
             s.is_https()
@@ -326,32 +438,23 @@ impl Session {
         let mut hosts = std::collections::HashSet::new();
         servers.retain(|s| hosts.insert(s.host.clone()));
         ensure!(!servers.is_empty(), "No authorized HTTPS content server");
-        let http = reqwest::Client::builder()
-            .tls_backend_rustls()
-            .http1_only()
-            .tcp_nodelay(true)
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let cdn = CdnClient::with_http_client(http);
+        let servers: Arc<[Server]> = servers.into();
         let mut loads = stream::iter(jobs)
             .map(|(id, gid)| {
                 let client = self.client.clone();
                 let servers = servers.clone();
-                let cdn = cdn.clone();
+                let cdn = self.cdn.clone();
                 async move {
                     let key = match client.get_depot_decryption_key(id, app).await {
                         Ok(key) => key,
-                        Err(Error::Steam(steamwire::EResult::AccessDenied)) if only.is_none() => {
+                        Err(Error::Steam(EResult::AccessDenied | EResult::Blocked))
+                            if only.is_none() =>
+                        {
                             eprintln!("Restricted depot {id} skipped");
                             return Ok(None);
                         }
                         Err(e) => return Err(e.into()),
                     };
-                    let code = client
-                        .get_manifest_request_code(id, app, gid, None, None)
-                        .await?;
-                    ensure!(code != 0, "Manifest access denied");
                     let depot = Arc::new(Depot {
                         status: self.status.clone(),
                         client,
@@ -363,12 +466,7 @@ impl Session {
                         cdn,
                         routes: Default::default(),
                     });
-                    let manifest = depot.manifest(gid, code).await?;
-                    println!(
-                        "App {app} depot {id} manifest {gid}, {} entries",
-                        manifest.files.len()
-                    );
-                    Ok::<_, anyhow::Error>(Some((depot, manifest)))
+                    Ok::<_, anyhow::Error>(Some((depot, gid)))
                 }
             })
             .buffered(4);
@@ -378,11 +476,10 @@ impl Session {
                 result.push(pair)
             }
         }
-        ensure!(!result.is_empty(), "No accessible depots");
-        Ok(Content {
+        Ok(Access {
             restricted: requested - result.len(),
             depots: result,
-            executables,
+            executables: plan.executables.clone(),
         })
     }
 }
@@ -412,7 +509,7 @@ pub struct Depot {
     pub id: u32,
     key: Zeroizing<Vec<u8>>,
     cdn: CdnClient,
-    servers: Vec<Server>,
+    servers: Arc<[Server]>,
     tokens: Mutex<std::collections::HashMap<String, (u32, String)>>,
     routes: parking_lot::Mutex<Routes>,
 }

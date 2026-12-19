@@ -59,6 +59,9 @@ impl Library {
             ..Default::default()
         }
     }
+    pub fn usage(&self) -> Option<(u64, usize, usize)> {
+        self.volume.upgrade().map(|v| v.usage())
+    }
     pub fn busy(&self) -> bool {
         self.child.is_some() || self.work.is_some()
     }
@@ -241,6 +244,9 @@ impl Library {
             return;
         }
         ui.label(title("Game library", 20.));
+        if !self.error.is_empty() {
+            ui.colored_label(WARN, &self.error);
+        }
         ui.add(
             TextEdit::singleline(&mut self.search)
                 .hint_text("Search by name or Steam App ID")
@@ -268,12 +274,22 @@ impl Library {
                     ui.horizontal(|ui| {
                         if ui
                             .add_sized(
-                                [ui.available_width() - 96., 36.],
+                                [ui.available_width() - 159., 36.],
                                 Button::new(title(&g.name, 15.)).truncate(),
                             )
                             .clicked()
                         {
                             selected = Some(idx);
+                        }
+                        if ui
+                            .button("Folder")
+                            .on_hover_text("Open Files in Explorer")
+                            .clicked()
+                            && let Err(e) = Command::new("explorer.exe")
+                                .arg(g.files(self.drive))
+                                .spawn()
+                        {
+                            self.error = e.to_string();
                         }
                         ui.label(hint(g.id.to_string()));
                     });

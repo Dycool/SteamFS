@@ -28,28 +28,44 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
     );
     Ok(value)
 }
-pub fn start(desktop: bool) -> Result<()> {
+const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
+
+pub fn start() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if desktop && (args.is_empty() || args == ["--tray"]) {
+    if args.is_empty() || args == ["--tray"] {
         return gui::run(!args.is_empty());
+    }
+    // Preserve redirected streams. A Windows GUI executable otherwise starts
+    // with no console even when invoked by a terminal.
+    let _ = winsafe::AttachConsole(winsafe::PidParent::Parent);
+    if args == ["--help"] || args == ["-h"] || args == ["help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args == ["--license"] {
+        print!("{}", include_str!("../LICENSE"));
+        return Ok(());
     }
     run(args, None)
 }
 
-// WinFsp's bundled build bindings support delay-loading a DLL beside the
-// application. Use the user's installed runtime and never overwrite a file.
+// Preload the absolute, registered WinFsp runtime before the delay loader
+// resolves its module name. Never extract a copy into the executable folder.
 fn init_driver() -> Result<winfsp::FspInit> {
+    static DRIVER: std::sync::OnceLock<winfsp::FspInit> = std::sync::OnceLock::new();
+    if let Some(init) = DRIVER.get() {
+        return Ok(*init);
+    }
     let runtime =
         driver::installed().context("Install WinFsp from https://winfsp.dev/rel/ and retry")?;
-    let dest = std::env::current_exe()?.with_file_name("winfsp-x64.dll");
-    if !dest.try_exists()? {
-        let mut src = fs::File::open(runtime)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().context("Application folder")?)
-            .context("Extract SteamFS to a writable folder")?;
-        std::io::copy(&mut src, &mut tmp)?;
-        tmp.persist_noclobber(dest)?;
-    }
-    Ok(winfsp::winfsp_init()?)
+    let _installed = winsafe::HINSTANCE::LoadLibrary(
+        runtime
+            .to_str()
+            .context("Invalid WinFsp installation path")?,
+    )
+    .context("Unable to load installed WinFsp runtime")?;
+    let init = winfsp::winfsp_init()?;
+    Ok(*DRIVER.get_or_init(|| init))
 }
 
 async fn cancelled(stop: &std::sync::atomic::AtomicBool) {
@@ -119,12 +135,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         ["library" | "unmount", d] => (None, None, *d),
         ["game" | "check-game", a, d] => (Some(a.parse()?), None, *d),
         ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
-        _ => {
-            println!(
-                "SteamFS login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test."
-            );
-            return Ok(());
-        }
+        _ => bail!("{USAGE}"),
     };
     ensure!(
         drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.ends_with(':'),
@@ -142,10 +153,10 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     }
     ensure!(!Path::new(&root).try_exists()?, "Drive already in use");
     let _fsp = init_driver()?;
-    let mode = if let Some(c) = &control {
-        c.mode
+    let mode = if control.is_some() {
+        Mode::Auto
     } else {
-        Mode::parse(&std::env::var("STEAMFS_READ_MODE").unwrap_or("NextChunk".into()))?
+        Mode::parse(&std::env::var("STEAMFS_READ_MODE").unwrap_or("Auto".into()))?
     };
     let cap = if let Some(c) = &control {
         c.cap
@@ -230,20 +241,24 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         .file_info_timeout(
             if writable && std::env::var("STEAMFS_WINDOWS_CACHE").as_deref() == Ok("0") {
                 0
+            } else if app.is_none() {
+                2000
             } else {
                 u32::MAX
             },
         )
+        .volume_info_timeout(1000)
         .flush_and_purge_on_cleanup(true)
         .post_cleanup_when_modified_only(true)
         .irp_timeout(60000);
-    let mut host = FileSystemHost::<Drive>::new(params, Drive(fs))?;
+    let mut host = FileSystemHost::<Drive>::new(params, Drive(fs.clone()))?;
     if control.is_none() {
         let signal = stop.clone();
         ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     }
     host.mount(drive.clone())?;
     host.start_with_threads(32)?;
+    let index = app.is_none().then(|| fs.start_index(stop.clone()));
     println!("Mounted {drive}. Close games and press Ctrl+C to stop.");
     let result = (|| -> Result<()> {
         fs::write(&flag, b"running")?;
@@ -300,6 +315,11 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         }
         Ok(())
     })();
+    stop.store(true, Ordering::Relaxed);
+    fs.index_stop.send_replace(true);
+    if let Some(index) = index {
+        index.abort();
+    }
     host.stop();
     host.unmount();
     drop(host);
