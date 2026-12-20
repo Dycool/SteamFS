@@ -214,6 +214,7 @@ pub struct Volume {
     tree: RwLock<Tree>,
     roots: HashMap<String, Root>,
     saved_records: HashMap<String, Row>,
+    local_records: std::collections::HashMap<u32, Vec<std::path::PathBuf>>,
     excluded: Option<std::collections::HashSet<u32>>,
     common: HashMap<String, Vec<String>>,
     preloads: parking_lot::Mutex<HashMap<u32, Preload>>,
@@ -270,6 +271,7 @@ impl Volume {
             tree: RwLock::new(tree),
             roots,
             saved_records: Default::default(),
+            local_records: Default::default(),
             excluded: None,
             common: Default::default(),
             preloads: Default::default(),
@@ -444,8 +446,13 @@ impl Volume {
             .join(format!("{app}.idx"));
         let work = async {
             // Browsing never grants data access. Opening content still calls Session::load.
+            let local = self.local_version(app);
             if let Some(version) = self.session.version(app)
-                && let Ok(index) = Index::listing(&path, &version)
+                && let Ok(index) = if let Some(expected) = &local {
+                    Index::read(&path, expected)
+                } else {
+                    Index::listing(&path, &version)
+                }
             {
                 return Ok(index);
             }
@@ -463,8 +470,8 @@ impl Volume {
             };
             let actual = access.version();
             let public = self.session.version(app).context("No depot list")?;
-            let version = if actual == public {
-                public
+            let version = if actual == public || local.as_ref() == Some(&actual) {
+                actual.clone()
             } else {
                 Index::partial_version(public)
             };
@@ -531,6 +538,7 @@ impl Volume {
         let db = self.overlay.as_ref().context("Missing library storage")?;
         self.excluded = libraries.filter(|l| l.registered).map(|l| {
             if prefer {
+                self.local_records = l.paths.clone();
                 Default::default()
             } else {
                 l.installed.clone()

@@ -16,7 +16,7 @@ use steamwire::types::kv::KeyValue;
 pub(crate) struct Libraries {
     pub registered: bool,
     pub installed: HashSet<u32>,
-    paths: HashMap<u32, Vec<PathBuf>>,
+    pub(super) paths: HashMap<u32, Vec<PathBuf>>,
 }
 impl Libraries {
     pub fn filter(&self, games: &mut Vec<(u32, String)>, all: bool) {
@@ -156,6 +156,18 @@ impl Libraries {
     }
 }
 
+fn matches_local(kv: &KeyValue, app: u32, record: &InstallRecord, version: &[(u32, u64)]) -> bool {
+    !version.is_empty()
+        && kv["appid"].as_u32() == Some(app)
+        && kv["StateFlags"].as_u32() == Some(4)
+        && kv["buildid"].as_u64() == Some(record.build)
+        && kv["installdir"].as_str() == Some(record.dir.as_str())
+        && kv["InstalledDepots"].children().len() == version.len()
+        && version.iter().all(|&(id, gid)| {
+            kv["InstalledDepots"][id.to_string().as_str()]["manifest"].as_u64() == Some(gid)
+        })
+}
+
 fn encode(
     app: u32,
     title: &str,
@@ -234,6 +246,20 @@ fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &Instal
 }
 
 impl Volume {
+    pub(super) fn local_version(&self, app: u32) -> Option<Vec<(u32, u64)>> {
+        let paths = self.local_records.get(&app)?;
+        let record = self.session.install_record(app)?;
+        let kv = KeyValue::load_text(paths.first()?).ok()?;
+        let version: Vec<_> = record
+            .depots
+            .iter()
+            .map(|&(id, gid, _)| (id, gid))
+            .filter(|(id, gid)| {
+                kv["InstalledDepots"][id.to_string().as_str()]["manifest"].as_u64() == Some(*gid)
+            })
+            .collect();
+        matches_local(&kv, app, &record, &version).then_some(version)
+    }
     pub(crate) fn ready_ids(&self) -> HashSet<u32> {
         let tree = self.tree.read();
         self.roots
@@ -290,11 +316,28 @@ impl Volume {
         if excluded.contains(&root.app) || self.shared(root).is_some() {
             return;
         }
-        let Some(record) = self.session.install_record(root.app) else {
+        let Some(mut record) = self.session.install_record(root.app) else {
             return;
         };
         if record.dir != name(&root.prefix) {
             return;
+        }
+        // Public depot lists can include optional packages. Trust a narrower
+        // set only when Steam installed exactly these manifests for this build.
+        if version.len() < record.depots.len() {
+            let Some(paths) = self.local_records.get(&root.app) else {
+                return;
+            };
+            if !paths.iter().all(|path| {
+                path.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
+                    && KeyValue::load_text(path)
+                        .is_ok_and(|kv| matches_local(&kv, root.app, &record, version))
+            }) {
+                return;
+            }
+            record
+                .depots
+                .retain(|&(id, gid, _)| version.contains(&(id, gid)));
         }
         let Some(bytes) = encode(root.app, &root.title, &record, version, size) else {
             return;
@@ -383,6 +426,20 @@ mod tests {
         assert!(l.hold(&l.installed).is_err());
         assert_eq!(std::fs::read_to_string(path)?, body);
         Ok(())
+    }
+    #[test]
+    fn local_depot_evidence_requires_same_build_and_exact_manifests() {
+        let kv=KeyValue::parse_text(r#""AppState" { "appid" "7" "StateFlags" "4" "buildid" "8" "installdir" "Test" "InstalledDepots" { "9" { "manifest" "10" } } }"#).unwrap();
+        let mut r = InstallRecord {
+            build: 8,
+            dir: "Test".into(),
+            depots: vec![(9, 10, 1), (11, 12, 1)],
+        };
+        assert!(matches_local(&kv, 7, &r, &[(9, 10)]));
+        assert!(!matches_local(&kv, 7, &r, &[(9, 11)]));
+        assert!(!matches_local(&kv, 7, &r, &[]));
+        r.build = 9;
+        assert!(!matches_local(&kv, 7, &r, &[(9, 10)]));
     }
     #[test]
     fn complete_depot_set_only() {
