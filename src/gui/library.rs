@@ -13,10 +13,12 @@ struct Game {
     directory: String,
     prefix: String,
     search: String,
+    registration: &'static str,
 }
 impl Game {
     fn new((id, name): (u32, String)) -> Self {
         Self {
+            registration: "Unavailable",
             directory: folder(id, &name),
             prefix: format!(r"SteamLibrary\steamapps\common\{}", folder(id, &name)),
             search: format!("{} {id}", name.to_lowercase()),
@@ -56,6 +58,9 @@ impl Library {
         let mut games: Vec<_> = games.into_iter().map(Game::new).collect();
         if let Some(fs) = volume.upgrade() {
             for game in &mut games {
+                game.registration = fs.registration(&game.directory);
+                game.search
+                    .push_str(&format!(" {}", game.registration.to_lowercase()));
                 if let Some(p) = fs.game_path(&game.directory) {
                     game.prefix = p.into();
                 }
@@ -188,6 +193,7 @@ impl Library {
                 game.id,
                 game.files(self.drive).display()
             )));
+            ui.label(hint(game.registration));
             if let Some(child) = &self.child {
                 ui.colored_label(MINT, format!("Running   ·   Process {}", child.child.id()));
             } else if self.work.is_some() {
@@ -274,7 +280,7 @@ impl Library {
         }
         ui.add(
             TextEdit::singleline(&mut self.search)
-                .hint_text("Search by name or Steam App ID")
+                .hint_text("Search by title, App ID or status")
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(10, 8)),
         );
@@ -286,9 +292,22 @@ impl Library {
             .filter(|(_, g)| g.search.contains(&query))
             .collect();
         ui.label(hint(format!(
-            "{} games     ·     Select a game to check available files",
-            matches.len()
-        )));
+            "{} games     ·     {} Steam manifests",
+            matches.len(),
+            matches
+                .iter()
+                .filter(|(_, g)| g.registration == "Steam manifest")
+                .count()
+        )))
+        .on_hover_ui(|ui| {
+            let mut counts = std::collections::BTreeMap::new();
+            for (_, game) in &matches {
+                *counts.entry(game.registration).or_insert(0) += 1;
+            }
+            for (reason, count) in counts {
+                ui.label(format!("{count}  {reason}"));
+            }
+        });
         let now = ui.input(|i| i.time);
         let mut selected = None;
         ScrollArea::vertical()
@@ -321,7 +340,8 @@ impl Library {
                         {
                             self.error = e.to_string();
                         }
-                        ui.label(hint(g.id.to_string()));
+                        ui.label(hint(g.id.to_string()))
+                            .on_hover_text(g.registration);
                     });
                 }
             });

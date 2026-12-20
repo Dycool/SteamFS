@@ -203,6 +203,35 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
             _=tokio::time::sleep(Duration::from_secs(if method!=SignIn::Saved{210}else{90}))=>bail!("Steam took too long to respond. Retry the mount.")
         }
     })? else{return Ok(())};
+    let mut games = games;
+    let all = app.is_none()
+        && match &control {
+            Some(c) => c.all_games,
+            None => match std::env::var("STEAMFS_LIBRARY_MODE").as_deref() {
+                Ok("all") => true,
+                Err(_) | Ok("missing") => false,
+                _ => bail!("Use STEAMFS_LIBRARY_MODE=missing or all"),
+            },
+        };
+    let libraries = if app.is_none() || layout {
+        let info = volume::acf::libraries(&drive).context("Cannot identify Steam libraries")?;
+        if !layout {
+            info.filter(&mut games, all);
+        }
+        Some(info)
+    } else {
+        None
+    };
+    let prefer = all
+        && libraries
+            .as_ref()
+            .is_some_and(|l| l.registered && !l.installed.is_empty());
+    if prefer {
+        ensure!(
+            !volume::acf::steam_running(),
+            "Exit Steam before mounting All games, or choose Not installed."
+        );
+    }
     let count = games.len();
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -248,7 +277,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     }
     let mut volume = Volume::library(rt.handle().clone(), session, reader.clone(), games, overlay);
     if layout || app.is_none() {
-        volume.steam_library(&drive)?;
+        volume.steam_library(libraries.as_ref(), prefer)?;
     }
     let fs = Arc::new(volume);
     let view = Arc::downgrade(&fs);
@@ -321,6 +350,22 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         }
         bail!(reason.message());
     }
+    let guards = if prefer {
+        let info = libraries.as_ref().context("Missing Steam library info")?;
+        ensure!(
+            !volume::acf::steam_running(),
+            "Steam opened during preparation. Exit Steam and retry."
+        );
+        let handles = info.hold(&fs.ready_ids())?;
+        ensure!(
+            !volume::acf::steam_running(),
+            "Steam opened during preparation. Exit Steam and retry."
+        );
+        println!("Reserved {} local manifests until unmount", handles.len());
+        handles
+    } else {
+        Vec::new()
+    };
     host.mount(drive.clone())?;
     host.start_with_threads(32)?;
 
@@ -386,6 +431,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     host.stop();
     host.unmount();
     drop(host);
+    drop(guards);
     let _ = fs::remove_file(flag);
     println!("Unmounted. {}", reader.stats());
     result

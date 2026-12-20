@@ -1,18 +1,41 @@
 //! Virtual installation records for complete games on a registered SteamFS drive.
 use super::{Root, Row, Volume, clean, item, key, name};
 use crate::steam::InstallRecord;
+use anyhow::Context;
 use anyhow::{Result, ensure};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
+    os::windows::fs::OpenOptionsExt,
+    path::PathBuf,
+};
 use steamwire::types::kv::KeyValue;
 
-pub(super) fn exclusions(drive: &str) -> Result<HashSet<u32>> {
+#[derive(Default)]
+pub(crate) struct Libraries {
+    pub registered: bool,
+    pub installed: HashSet<u32>,
+    paths: HashMap<u32, Vec<PathBuf>>,
+}
+impl Libraries {
+    pub fn filter(&self, games: &mut Vec<(u32, String)>, all: bool) {
+        if !all {
+            games.retain(|(id, _)| !self.installed.contains(id));
+        }
+    }
+}
+pub(crate) fn libraries(drive: &str) -> Result<Libraries> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Valve\Steam")?;
     let steam = std::path::PathBuf::from(key.get_value::<String, _>("SteamPath")?);
     let libraries = KeyValue::load_text(steam.join("steamapps/libraryfolders.vdf"))?;
-    from_libraries(&libraries, drive)
+    let mut info = from_libraries(&libraries, drive)?;
+    info.collect_paths(&libraries, drive)?;
+    Ok(info)
 }
-fn from_libraries(libraries: &KeyValue, drive: &str) -> Result<HashSet<u32>> {
+fn from_libraries(libraries: &KeyValue, drive: &str) -> Result<Libraries> {
+    ensure!(!libraries.children().is_empty(), "No Steam libraries found");
     let mut registered = false;
     let mut ids = HashSet::new();
     for lib in libraries.children() {
@@ -33,8 +56,104 @@ fn from_libraries(libraries: &KeyValue, drive: &str) -> Result<HashSet<u32>> {
             );
         }
     }
-    ensure!(registered, "Steam library is not registered");
-    Ok(ids)
+    Ok(Libraries {
+        registered,
+        installed: ids,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn steam_running() -> bool {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    sys.processes()
+        .values()
+        .any(|p| p.name().eq_ignore_ascii_case("steam.exe"))
+}
+impl Libraries {
+    fn collect_paths(&mut self, libs: &KeyValue, drive: &str) -> Result<()> {
+        for lib in libs.children() {
+            let Some(path) = lib["path"].as_str() else {
+                continue;
+            };
+            let path = path.replace('/', "\\");
+            if path
+                .to_ascii_uppercase()
+                .starts_with(&drive.to_ascii_uppercase())
+                || !matches!(
+                    path.as_bytes(),
+                    [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+                )
+            {
+                continue;
+            }
+            let dir = PathBuf::from(path).join("steamapps");
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let Some(id) = file
+                    .strip_prefix("appmanifest_")
+                    .and_then(|s| s.strip_suffix(".acf"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                self.installed.insert(id);
+                self.paths.entry(id).or_default().push(entry.path());
+            }
+        }
+        Ok(())
+    }
+    // Read-only, non-inheritable Windows handles. No rename, ACL or registry changes.
+    // Releasing the last handle restores access even on process termination.
+    pub fn hold(&self, ids: &HashSet<u32>) -> Result<Vec<File>> {
+        let mut guards = Vec::new();
+        let mut distinct = HashSet::new();
+        for app in ids.intersection(&self.installed) {
+            let paths = self
+                .paths
+                .get(app)
+                .context("Local Steam manifest is unavailable")?;
+            for path in paths {
+                let canonical = path.canonicalize()?;
+                if !distinct.insert(canonical) {
+                    continue;
+                }
+                let mut file = File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(path)
+                    .with_context(|| {
+                        format!(
+                            "Cannot reserve {}. Exit Steam or use Not installed.",
+                            path.display()
+                        )
+                    })?;
+                let mut text = String::new();
+                ensure!(
+                    file.metadata()?.len() <= 1024 * 1024,
+                    "Unexpected Steam manifest size"
+                );
+                file.read_to_string(&mut text)?;
+                let kv = KeyValue::parse_text(&text)?;
+                ensure!(
+                    kv["appid"].as_u32() == Some(*app) && kv["StateFlags"].as_u32() == Some(4),
+                    "App {app} has a pending Steam operation. Use Not installed."
+                );
+                guards.push(file);
+            }
+        }
+        Ok(guards)
+    }
 }
 
 fn encode(
@@ -115,6 +234,55 @@ fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &Instal
 }
 
 impl Volume {
+    pub(crate) fn ready_ids(&self) -> HashSet<u32> {
+        let tree = self.tree.read();
+        self.roots
+            .values()
+            .filter(|root| {
+                tree.contains_key(&key(&format!(
+                    r"SteamLibrary\steamapps\appmanifest_{}.acf",
+                    root.app
+                )))
+            })
+            .map(|r| r.app)
+            .collect()
+    }
+    pub fn registration(&self, dir: &str) -> &'static str {
+        let Some(root) = self.roots.get(&key(dir)) else {
+            return "Unavailable";
+        };
+        let Some(excluded) = &self.excluded else {
+            return "Drive not registered";
+        };
+        if excluded.contains(&root.app) {
+            return "Installed elsewhere";
+        }
+        if self.shared(root).is_some() {
+            return "Shared folder";
+        }
+        if self.tree.read().contains_key(&key(&format!(
+            r"SteamLibrary\steamapps\appmanifest_{}.acf",
+            root.app
+        ))) {
+            return "Steam manifest";
+        }
+        let state = root.loaded.lock();
+        if state.failure.is_some() {
+            return "Index failed";
+        }
+        if state
+            .index
+            .as_ref()
+            .is_some_and(|idx| idx.version.last() == Some(&(0, 0)))
+            || state.ready.as_ref().is_some_and(|d| d.restricted > 0)
+        {
+            return "Restricted depots";
+        }
+        if self.session.install_record(root.app).is_none() {
+            return "No Windows build";
+        }
+        "No manifest"
+    }
     pub(super) fn publish_record(&self, root: &Root, version: &[(u32, u64)], size: u64) {
         let Some(excluded) = &self.excluded else {
             return;
@@ -165,8 +333,15 @@ mod tests {
     #[test]
     fn require_registered_drive_and_exclude_other_installs() {
         let libs=KeyValue::parse_text(r#""libraryfolders" { "0" { "path" "C:\\Steam" "apps" { "730" "123" } } "1" { "path" "S:\\SteamLibrary" "apps" { "42" "111" } } }"#).unwrap();
-        assert_eq!(from_libraries(&libs, "s:").unwrap(), HashSet::from([730]));
-        assert!(from_libraries(&libs, "T:").is_err());
+        let info = from_libraries(&libs, "s:").unwrap();
+        assert!(info.registered);
+        assert_eq!(info.installed, HashSet::from([730]));
+        let mut games = vec![(730, String::new()), (42, String::new())];
+        info.filter(&mut games, true);
+        assert_eq!(games.len(), 2);
+        info.filter(&mut games, false);
+        assert_eq!(games, vec![(42, String::new())]);
+        assert!(!from_libraries(&libs, "T:").unwrap().registered);
     }
     #[test]
     fn writable_record_preserves_steam_edits_until_build_changes() -> Result<()> {
@@ -185,6 +360,28 @@ mod tests {
         assert!(compatible(&db, &row, 1, &record));
         record.build = 100;
         assert!(!compatible(&db, &row, 1, &record));
+        Ok(())
+    }
+    #[test]
+    fn manifest_reservations_release_on_drop_and_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("appmanifest_7.acf");
+        let body = r#""AppState" { "appid" "7" "StateFlags" "4" }"#;
+        std::fs::write(&path, body)?;
+        let mut l = Libraries::default();
+        l.installed.insert(7);
+        l.paths.insert(7, vec![path.clone()]);
+        assert!(l.hold(&HashSet::from([9]))?.is_empty());
+        let guards = l.hold(&l.installed)?;
+        assert!(File::open(&path).is_err());
+        drop(guards);
+        assert_eq!(std::fs::read_to_string(&path)?, body);
+        l.paths
+            .get_mut(&7)
+            .unwrap()
+            .push(dir.path().join("missing.acf"));
+        assert!(l.hold(&l.installed).is_err());
+        assert_eq!(std::fs::read_to_string(path)?, body);
         Ok(())
     }
     #[test]

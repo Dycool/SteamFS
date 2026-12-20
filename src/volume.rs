@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 use windows::Win32::Foundation::*;
 use winfsp::{FspError, Result, U16CStr, filesystem::*};
 
-mod acf;
+pub(crate) mod acf;
 mod index;
 mod launch;
 use index::{Index, List};
@@ -523,9 +523,19 @@ impl Volume {
     pub fn game_path(&self, dir: &str) -> Option<&str> {
         self.roots.get(&key(dir)).map(|r| r.prefix.as_str())
     }
-    pub fn steam_library(&mut self, drive: &str) -> anyhow::Result<()> {
+    pub fn steam_library(
+        &mut self,
+        libraries: Option<&acf::Libraries>,
+        prefer: bool,
+    ) -> anyhow::Result<()> {
         let db = self.overlay.as_ref().context("Missing library storage")?;
-        self.excluded = acf::exclusions(drive).ok();
+        self.excluded = libraries.filter(|l| l.registered).map(|l| {
+            if prefer {
+                Default::default()
+            } else {
+                l.installed.clone()
+            }
+        });
         // Independent, immovable roots prevent cross-directory renames into
         // game content and keep the Steam client metadata separate from saves.
         let mut map = Tree::new();

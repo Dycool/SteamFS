@@ -21,7 +21,7 @@
 1. Download the **SteamFS-windows-x64** artifact from a successful [Windows build](https://github.com/Dycool/SteamFS/actions/workflows/build.yml). GitHub requires sign-in for Actions downloads. Tagged previews appear under [Releases](https://github.com/Dycool/SteamFS/releases). Extract the single **SteamFS.exe** from the ZIP.
 2. Run **SteamFS.exe**. If prompted, install [WinFsp](https://winfsp.dev/rel/) and click **Check again**. SteamFS loads the installed x64 runtime directly from the registered WinFsp folder. The Windows driver remains a separate prerequisite.
 3. Click **Sign in with Steam**. Scan the private QR code with Steam Guard and approve the SteamFS sign-in. Signing in leaves the drive unmounted.
-4. Choose a free drive letter and RAM ceiling. Click **Mount library**. Future mounts use your saved login.
+4. Choose **Not installed** (default) or **All games**, a free drive letter and a RAM ceiling. Exit Steam first for **All games**. Click **Mount library**. Future mounts use your saved login.
 5. Open **Library** and search by title or App ID. Click **Folder** to browse the game directly. Select the title to check its manifests and any restricted depots. Single-click for details. Double-click a title to preload small files and previously requested archive chunks into available RAM. Direct launches also start preloading. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
 6. Open a game under `S:\SteamLibrary\steamapps\common\<installdir>` in Explorer. SteamFS uses Steam product information where available and falls back to the title and App ID. Games sharing an install directory share a folder. The first loaded file wins on path collisions.
 7. Close games and open files before selecting **Unmount drive**. SteamFS waits for the process it started directly. A launcher may exit before the game it starts, so close those games separately. The temporary reader window is released. Local writes survive.
@@ -82,7 +82,7 @@ Run `SteamFS.exe` without arguments for the dashboard. The same executable accep
 | `mount 730 2347770 U:` | Single read-only depot at the root |
 | `check-game 730 U:` or `check 730 2347770 U:` | Mount read-only, sample 4 KiB and unmount |
 
-Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32 to half of physical RAM in MiB), `STEAMFS_TRANSFERS` (2–64, default 32), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
+Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_LIBRARY_MODE` (`missing` by default, or `all`), `STEAMFS_RAM_MIB` (32 to half of physical RAM in MiB), `STEAMFS_TRANSFERS` (2–64, default 32), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
 
 ## Build
 
@@ -116,7 +116,11 @@ The read-only preview does not create app manifests or register an installation.
 
 Selecting the drive in Steam Storage lets Steam create its own library metadata under `S:\SteamLibrary`. After adding the drive in Steam Storage, remount the same letter. SteamFS checks Steam's library list, prepares game folders and generates eligible `steamapps/appmanifest_<id>.acf` records before exposing the drive. Wait for **Mounted** before starting Steam. If Steam was already running, exit and reopen it after mounting to rescan.
 
-SteamFS skips apps already registered elsewhere, shared install folders, incomplete Windows base depot sets, and entries without matching build, directory or launch information. The SteamFS catalog can therefore be larger than Steam's installed list. Steam's changes to matching installation records are stored in the account's writable overlay. Detection alone does not establish launch, update or anti-cheat compatibility.
+**Not installed** omits games installed on other Steam drives. **All games** lists the full catalog. On a registered drive it experimentally prefers streamed copies by opening matching local app manifests exclusively for reading. Steam may report unreadable local manifests. SteamFS leaves game files and library settings in place. Local-only games and games without a complete virtual installation remain on their original drives.
+
+For **All games**, exit Steam fully, mount, then start Steam. Close games and exit Steam again before unmounting. Windows releases the file handles on unmount or process exit. Restart Steam to rescan local installations. If a matching manifest is busy or has an update pending, finish the operation or use **Not installed**.
+
+Hover over the game count in **Library** for a breakdown, or search for a registration status. SteamFS skips shared install folders, incomplete Windows base depot sets, and entries without matching build, directory or launch information. The SteamFS catalog can therefore be larger than Steam's installed list. Steam's changes to matching installation records are stored in the account's writable overlay. Detection alone does not establish launch, update or anti-cheat compatibility.
 Use the SteamFS dashboard to browse the catalog. Keep native installs, updates and workshop downloads on a normal Steam drive. The virtual library reports zero available install space. Local saves still use the overlay drive and some games may check free space before writing.
 
 For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\SteamLibrary\steamapps\common\<installdir>"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.

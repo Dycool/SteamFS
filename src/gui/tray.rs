@@ -116,7 +116,6 @@ impl Instance {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Show,
-    Hide,
     Login,
     Mount,
     Unmount,
@@ -130,7 +129,6 @@ impl Action {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "show" => Self::Show,
-            "hide" => Self::Hide,
             "sign" => Self::Login,
             "mount" => Self::Mount,
             "unmount" => Self::Unmount,
@@ -154,7 +152,6 @@ pub struct Tray {
     unmount: MenuItem,
     drive: MenuItem,
     library: MenuItem,
-    hide: MenuItem,
     summary: MenuItem,
     previous: String,
     pub instance: Instance,
@@ -162,7 +159,6 @@ pub struct Tray {
 impl Tray {
     pub fn new(ctx: &eframe::egui::Context, instance: Instance) -> Result<Self> {
         let show = MenuItem::with_id("show", "Show SteamFS", true, None);
-        let hide = MenuItem::with_id("hide", "Hide to tray", true, None);
         let sign = MenuItem::with_id("sign", "Sign in with Steam…", true, None);
         let mount = MenuItem::with_id("mount", "Mount library", false, None);
         let unmount = MenuItem::with_id("unmount", "Unmount drive…", false, None);
@@ -188,7 +184,6 @@ impl Tray {
             &summary,
             &PredefinedMenuItem::separator(),
             &show,
-            &hide,
             &library,
             &drive,
             &PredefinedMenuItem::separator(),
@@ -240,7 +235,6 @@ impl Tray {
             unmount,
             drive,
             library,
-            hide,
             summary,
             previous: String::new(),
             instance,
@@ -298,7 +292,6 @@ impl Tray {
         self.previous = key;
         let _ = self.icon.set_tooltip(Some(format!("SteamFS  ·  {status}")));
         self.summary.set_text(status);
-        self.hide.set_enabled(!app.hidden);
         self.sign.set_enabled(idle);
         self.sign.set_text(if app.saved {
             "Sign in again…"

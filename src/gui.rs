@@ -34,6 +34,7 @@ pub struct Control {
     pub events: Reporter,
     pub stop: Arc<AtomicBool>,
     pub cap: usize,
+    pub all_games: bool,
     pub transfers: usize,
     pub connection: Option<crate::Connection>,
 }
@@ -116,13 +117,13 @@ struct Desktop {
     connection: Option<crate::Connection>,
     drive: char,
     cap: usize,
+    all_games: bool,
     transfers: usize,
     max_cap: usize,
     stats: Stats,
     uptime: Duration,
     speed: VecDeque<f32>,
     driver: bool,
-    about: bool,
     games: usize,
     preparing: String,
     library: Library,
@@ -203,6 +204,7 @@ impl Desktop {
             renew: false,
             connection: None,
             drive: 'S',
+            all_games: false,
             transfers: 32,
             cap: max_cap.min(8192),
             max_cap,
@@ -210,7 +212,6 @@ impl Desktop {
             uptime: Duration::ZERO,
             speed: VecDeque::new(),
             driver: crate::driver::installed().is_some(),
-            about: false,
             games: 0,
             preparing: String::new(),
             library: Library::default(),
@@ -224,7 +225,6 @@ impl Desktop {
         if self.phase != Phase::Idle || (!sign_in && (!self.saved || self.renew || !self.driver)) {
             return;
         }
-        self.about = false;
         self.forget = false;
         self.phase = if sign_in {
             self.connection = None;
@@ -241,6 +241,7 @@ impl Desktop {
             events: events.clone(),
             stop: self.stop.clone(),
             cap: self.cap,
+            all_games: self.all_games,
             transfers: self.transfers,
             connection: self.connection.take(),
         };
@@ -260,6 +261,12 @@ impl Desktop {
         });
     }
     fn cancel(&mut self) {
+        if self.phase == Phase::Mounted && self.all_games && crate::volume::acf::steam_running() {
+            self.confirm = false;
+            self.quit = false;
+            self.error = "Exit Steam before unmounting All games to restore local installs.".into();
+            return;
+        }
         self.stop.store(true, Ordering::Relaxed);
         self.qr = None;
         self.phase = Phase::Stopping;
@@ -392,6 +399,11 @@ impl Desktop {
             ui.separator();
             ui.add_space(4.);
             ui.label(title("Virtual drive", 18.));
+            ui.horizontal(|ui|{
+                ui.selectable_value(&mut self.all_games,false,"Not installed").on_hover_text("Only games not installed on another Steam drive");
+                ui.selectable_value(&mut self.all_games,true,"All games").on_hover_text("Exit Steam before mounting or unmounting. Temporarily reserve local manifests for complete duplicates.");
+            });
+            if idle && self.all_games { ui.label(hint("Exit Steam before mounting or unmounting.")); }
             ui.label(hint("Drive letter"));
             ComboBox::from_id_salt("drive")
                 .width(242.)
@@ -638,7 +650,6 @@ impl Desktop {
         self.hidden = true;
         self.confirm = false;
         self.forget = false;
-        self.about = false;
         if self.phase != Phase::Stopping {
             self.quit = false;
         }
@@ -650,7 +661,6 @@ impl Desktop {
     fn action(&mut self, ctx: &Context, action: Action) {
         match action {
             Action::Show => self.show(ctx),
-            Action::Hide => self.hide(ctx),
             Action::Library if self.phase == Phase::Mounted => {
                 self.library.visible = true;
                 self.show(ctx);
@@ -668,7 +678,6 @@ impl Desktop {
                     self.show(ctx);
                     return;
                 }
-                self.about = false;
                 self.forget = false;
                 self.quit = action == Action::Exit;
                 match self.phase {
@@ -778,12 +787,6 @@ impl Desktop {
                                 .background_color(LINE),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("About").clicked() {
-                                self.about = true;
-                            }
-                            if self.tray.is_some() && ui.button("Hide to tray").clicked() {
-                                self.hide(ctx);
-                            }
                             let status = match self.phase {
                                 Phase::Idle => "Not mounted",
                                 Phase::Signing => "Signing in…",
@@ -867,30 +870,6 @@ impl Desktop {
                     });
                 });
             });
-        if self.about {
-            Modal::new(Id::new("about")).show(ctx, |ui| {
-                ui.set_width(378.);
-                ui.label(title(concat!("SteamFS  ", env!("CARGO_PKG_VERSION")), 22.));
-                ui.label("Work in progress. Back up important saves before testing.");
-                ui.hyperlink_to(
-                    "Documentation and source",
-                    "https://github.com/Dycool/SteamFS",
-                );
-                ui.separator();
-                ui.hyperlink_to(
-                    "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos",
-                    "https://github.com/winfsp/winfsp",
-                );
-                ui.collapsing("SteamFS license", |ui| {
-                    ScrollArea::vertical().max_height(240.).show(ui, |ui| {
-                        ui.label(include_str!("../LICENSE"));
-                    });
-                });
-                if ui.button("Close").clicked() {
-                    self.about = false;
-                }
-            });
-        }
         if self.phase == Phase::Signing {
             Modal::new(Id::new("login")).show(ctx, |ui| {
                 ui.set_width(318.);
@@ -927,7 +906,7 @@ impl Desktop {
                 ui.label(if self.forget {
                     "This removes the local SteamFS sign-in. Your game writes stay on disk."
                 } else {
-                    "Close games and files on the drive first. Unmounting clears the RAM window."
+                    if self.all_games {"Exit Steam and close games before restoring local libraries."}else{"Close games and files on the drive first. Unmounting clears the RAM window."}
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -989,7 +968,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             d.phase = Phase::Mounted;
             d.rx = Some(rx);
-            d.action(&ctx, Action::Hide);
+            d.hide(&ctx);
             assert!(d.hidden && !d.stop.load(Ordering::Relaxed) && d.phase == Phase::Mounted);
             tx.send(Event::SessionEnded(reason)).unwrap();
             d.poll(&ctx);
