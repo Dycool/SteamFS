@@ -516,6 +516,16 @@ impl Volume {
                     map.remove(&key(&p));
                     continue;
                 }
+                // A new manifest may omit the parent of a local save.
+                let mut dir = parent(&r.path);
+                while !dir.is_empty() {
+                    let path = full(dir);
+                    if map.contains_key(&key(&path)) {
+                        break;
+                    }
+                    map.insert(key(&path), item(&path, Row::empty(app, dir.into(), 1)));
+                    dir = parent(dir);
+                }
                 let asset = if r.base > 0 {
                     let source = key(&full(&r.source));
                     let asset = original.get(&source).and_then(|node| {

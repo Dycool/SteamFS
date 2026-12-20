@@ -272,7 +272,10 @@ mod tests {
         moved.path = r"backup\slot.dat".into();
         let mut bad = moved.clone();
         bad.app = 13;
-        assert!(db.move_tree(&[(r.clone(), bad)]).is_err());
+        let batch = [(r.clone(), moved.clone()), (dst, bad)];
+        assert!(db.move_tree(&batch).is_err());
+        assert_eq!(db.ranges(&r, 0, 3)?[0].1, b"new");
+        assert!(db.ranges(&moved, 0, 3)?.is_empty());
         db.move_tree(&[(r, moved.clone())])?;
         drop(db);
         let db = Overlay::open(dir.path())?;
