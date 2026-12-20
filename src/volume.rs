@@ -102,18 +102,28 @@ pub(crate) fn folder(id: u32, title: &str) -> String {
     let title = title.trim_matches([' ', '.']);
     format!("{} [{id}]", if title.is_empty() { "App" } else { title })
 }
+fn attributes(bits: u32, kind: i32) -> u32 {
+    let flags = bits & 0x3127;
+    if kind == 1 {
+        flags | 16
+    } else if flags == 0 {
+        128
+    } else {
+        flags
+    }
+}
 impl Item {
     fn info(&self) -> FileInfo {
         let r = &self.row;
         FileInfo {
-            file_attributes: if r.kind == 1 { 16 } else { 32 },
+            file_attributes: r.attrs,
             file_size: r.size,
             allocation_size: r.size.next_multiple_of(4096),
             index_number: self.id,
-            creation_time: r.time,
-            last_access_time: r.time,
+            creation_time: if r.created == 0 { r.time } else { r.created },
+            last_access_time: if r.accessed == 0 { r.time } else { r.accessed },
             last_write_time: r.time,
-            change_time: r.time,
+            change_time: if r.changed == 0 { r.time } else { r.changed },
             ..Default::default()
         }
     }
@@ -489,15 +499,20 @@ impl Volume {
                     continue;
                 }
                 let asset = if r.base > 0 {
-                    let base = original
-                        .get(&key(&full(&r.source)))
-                        .context("Local changes require a missing base")?
-                        .read();
-                    ensure!(
-                        base.row.hash == r.hash && r.base <= base.row.size,
-                        "Base changed. Local writes preserved"
-                    );
-                    Some(base.asset.clone().context("Missing base")?)
+                    let source = key(&full(&r.source));
+                    let asset = original.get(&source).and_then(|node| {
+                        let base = node.read();
+                        if base.row.hash == r.hash && r.base <= base.row.size {
+                            base.asset.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    if asset.is_none() {
+                        eprintln!("App {app}: missing or changed base for {}", r.path);
+                    }
+                    // Keep the local bytes. Only reads needing missing bytes fail.
+                    asset
                 } else {
                     None
                 };
@@ -630,7 +645,17 @@ impl Volume {
         let mut row = f.row.clone();
         row.size = size;
         row.base = row.base.min(size);
+        if row.created == 0 {
+            row.created = row.time;
+        }
         row.time = now();
+        row.changed = row.time;
+        row.attrs = attributes(row.attrs | 32, 0);
+        if let Some((0, data)) = write
+            && data.len() as u64 >= row.base
+        {
+            row.base = 0;
+        }
         self.db()?
             .update(&row, write.map_or(size, |w| w.0), write.map(|w| w.1))
             .map_err(io)?;
@@ -867,7 +892,7 @@ impl FileSystemContext for Drive {
         n: &U16CStr,
         opts: u32,
         _: u32,
-        _: u32,
+        attrs: u32,
         _: Option<&[c_void]>,
         _: u64,
         _: Option<&[u8]>,
@@ -881,7 +906,8 @@ impl FileSystemContext for Drive {
             return Err(STATUS_OBJECT_NAME_COLLISION.into());
         }
         let (app, rel, full) = Volume::dest(&tree, &p)?;
-        let r = Row::empty(app, rel, (opts & 1) as i32);
+        let mut r = Row::empty(app, rel, (opts & 1) as i32);
+        r.attrs = attributes(attrs | r.attrs, r.kind);
         self.db()?.update(&r, 0, None).map_err(io)?;
         let node = item(&full, r);
         node.write().modified = true;
@@ -914,22 +940,31 @@ impl FileSystemContext for Drive {
     fn set_basic_info(
         &self,
         n: &Node,
-        _: u32,
-        _: u64,
-        _: u64,
+        attrs: u32,
+        created: u64,
+        accessed: u64,
         write: u64,
-        _: u64,
+        changed: u64,
         info: &mut FileInfo,
     ) -> Result<()> {
         let mut f = n.write();
         f.writable()?;
-        if write != 0 && write <= i64::MAX as u64 {
-            let mut r = f.row.clone();
-            r.time = write;
-            self.db()?.update(&r, r.size, None).map_err(io)?;
-            f.row = r;
-            f.modified = true;
+        let mut r = f.row.clone();
+        let old = f.info();
+        let time = |value: u64, previous| match value {
+            1..=0x7fff_ffff_ffff_ffff => value,
+            _ => previous,
+        };
+        r.created = time(created, old.creation_time);
+        r.accessed = time(accessed, old.last_access_time);
+        r.time = time(write, r.time);
+        r.changed = time(changed, old.change_time);
+        if attrs != u32::MAX && attrs != 0 {
+            r.attrs = attributes(attrs, r.kind);
         }
+        self.db()?.update(&r, r.size, None).map_err(io)?;
+        f.row = r;
+        f.modified = true;
         *info = f.info();
         Ok(())
     }
@@ -1007,7 +1042,8 @@ impl FileSystemContext for Drive {
         f.writable()?;
         let old = key(&f.full);
         let target = key(&p);
-        if app != f.row.app || has_children(&tree, &old) {
+        let prefix = format!("{old}\\");
+        if app != f.row.app || target.starts_with(&prefix) {
             return Err(STATUS_ACCESS_DENIED.into());
         }
         let other = tree.get(&target).filter(|x| !Arc::ptr_eq(x, n)).cloned();
@@ -1023,7 +1059,35 @@ impl FileSystemContext for Drive {
         }
         let mut r = f.row.clone();
         r.path = rel;
-        self.db()?.remove(&f.row, Some(&r)).map_err(io)?;
+        if f.row.kind == 1 {
+            let children: Vec<_> = tree
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, node)| (k.clone(), node.clone()))
+                .collect();
+            let mut guards: Vec<_> = children.iter().map(|(_, node)| node.write()).collect();
+            let mut moves = vec![(f.row.clone(), r.clone())];
+            let depth = f.row.path.split('\\').count();
+            for child in &guards {
+                child.writable()?;
+                let mut next = child.row.clone();
+                let suffix = child.row.path.split('\\').skip(depth).collect::<Vec<_>>();
+                next.path = format!(r"{}\{}", r.path, suffix.join("\\"));
+                moves.push((child.row.clone(), next));
+            }
+            self.db()?.move_tree(&moves).map_err(io)?;
+            let depth = f.full.split('\\').count();
+            for ((k, node), child) in children.iter().zip(&mut guards) {
+                tree.remove(k);
+                let suffix = child.full.split('\\').skip(depth).collect::<Vec<_>>();
+                let tail = suffix.join("\\");
+                child.full = format!(r"{full}\{tail}");
+                child.row.path = format!(r"{}\{tail}", r.path);
+                tree.insert(key(&child.full), node.clone());
+            }
+        } else {
+            self.db()?.remove(&f.row, Some(&r)).map_err(io)?;
+        }
         if let Some(v) = victim.as_mut() {
             self.resize(v.row.app, v.row.size, 0);
             v.removed = true;

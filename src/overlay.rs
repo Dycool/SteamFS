@@ -21,6 +21,10 @@ pub struct Row {
     pub base: u64,
     pub size: u64,
     pub time: u64,
+    pub attrs: u32,
+    pub created: u64,
+    pub accessed: u64,
+    pub changed: u64,
 }
 impl Row {
     pub fn empty(app: u32, path: String, kind: i32) -> Self {
@@ -33,6 +37,10 @@ impl Row {
             base: 0,
             size: 0,
             time: now(),
+            attrs: if kind == 1 { 16 } else { 32 },
+            created: 0,
+            accessed: 0,
+            changed: 0,
         }
     }
     fn save(&self, t: &Transaction) -> Result<()> {
@@ -47,6 +55,17 @@ impl Row {
                 i64::try_from(self.base)?,
                 i64::try_from(self.size)?,
                 i64::try_from(self.time)?
+            ],
+        )?;
+        t.execute(
+            "INSERT OR REPLACE INTO metadata VALUES (?,?,?,?,?,?)",
+            params![
+                self.app,
+                self.path,
+                self.attrs,
+                self.created,
+                self.accessed,
+                self.changed
             ],
         )?;
         Ok(())
@@ -76,6 +95,7 @@ impl Overlay {
         let db = Connection::open(dir.join("changes.db"))?;
         db.create_collation("WINPATH", |a, b| a.to_uppercase().cmp(&b.to_uppercase()))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS metadata(app INTEGER,path TEXT COLLATE WINPATH,attrs INTEGER,created INTEGER,accessed INTEGER,changed INTEGER,PRIMARY KEY(app,path));
     CREATE TABLE IF NOT EXISTS files(app INTEGER,path TEXT,kind INTEGER,source TEXT,hash TEXT,base INTEGER,size INTEGER,time INTEGER,PRIMARY KEY(app,path));
     CREATE TABLE IF NOT EXISTS writes(app INTEGER,path TEXT,start INTEGER,bytes BLOB,PRIMARY KEY(app,path,start));
     CREATE UNIQUE INDEX IF NOT EXISTS file_names ON files(app,path COLLATE WINPATH);")?;
@@ -100,7 +120,7 @@ impl Overlay {
     }
     pub fn rows(&self, app: u32) -> Result<Vec<Row>> {
         let db = self.db.lock();
-        let mut q=db.prepare("SELECT path,kind,source,hash,base,size,time FROM files WHERE app=? ORDER BY length(path)")?;
+        let mut q=db.prepare("SELECT f.path,kind,source,hash,base,size,time,coalesce(attrs,case kind when 1 then 16 else 32 end),coalesce(created,0),coalesce(accessed,0),coalesce(changed,0) FROM files f LEFT JOIN metadata m ON m.app=f.app AND m.path=f.path WHERE f.app=? ORDER BY length(f.path)")?;
         let rows = q.query_map([app], |r| {
             Ok(Row {
                 app,
@@ -111,6 +131,10 @@ impl Overlay {
                 base: num(r, 4)?,
                 size: num(r, 5)?,
                 time: num(r, 6)?,
+                attrs: r.get(7)?,
+                created: num(r, 8)?,
+                accessed: num(r, 9)?,
+                changed: num(r, 10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -185,6 +209,20 @@ impl Overlay {
     pub fn remove(&self, row: &Row, replacement: Option<&Row>) -> Result<()> {
         let mut db = self.db.lock();
         let t = db.transaction()?;
+        Self::move_row(&t, row, replacement)?;
+        t.commit()?;
+        Ok(())
+    }
+    pub fn move_tree(&self, moves: &[(Row, Row)]) -> Result<()> {
+        let mut db = self.db.lock();
+        let t = db.transaction()?;
+        for (old, new) in moves {
+            Self::move_row(&t, old, Some(new))?;
+        }
+        t.commit()?;
+        Ok(())
+    }
+    fn move_row(t: &Transaction, row: &Row, replacement: Option<&Row>) -> Result<()> {
         let same = replacement.is_some_and(|r| r.path.to_uppercase() == row.path.to_uppercase());
         if let Some(new) = replacement {
             ensure!(new.app == row.app, "Cross-game rename");
@@ -198,16 +236,15 @@ impl Overlay {
                 "UPDATE writes SET path=? WHERE app=? AND path=?",
                 params![new.path, row.app, row.path],
             )?;
-            new.save(&t)?;
+            new.save(t)?;
         }
         if !same {
             t.execute(
                 "DELETE FROM writes WHERE app=? AND path=?",
                 params![row.app, row.path],
             )?;
-            Row::empty(row.app, row.path.clone(), -1).save(&t)?;
+            Row::empty(row.app, row.path.clone(), -1).save(t)?;
         }
-        t.commit()?;
         Ok(())
     }
 }
@@ -215,6 +252,36 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_rotation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Overlay::open(dir.path())?;
+        let mut r = Row::empty(12, "Save.tmp".into(), 0);
+        r.size = 3;
+        r.attrs = 34;
+        r.created = 123;
+        db.update(&r, 0, Some(b"new"))?;
+        let mut dst = r.clone();
+        dst.path = "save.tmp".into();
+        db.remove(&r, Some(&dst))?;
+        assert_eq!(db.ranges(&dst, 0, 3)?[0].1, b"new");
+        r.path = "slot.dat".into();
+        db.update(&r, 0, Some(b"old"))?;
+        db.remove(&dst, Some(&r))?;
+        let mut moved = r.clone();
+        moved.path = r"backup\slot.dat".into();
+        let mut bad = moved.clone();
+        bad.app = 13;
+        assert!(db.move_tree(&[(r.clone(), bad)]).is_err());
+        db.move_tree(&[(r, moved.clone())])?;
+        drop(db);
+        let db = Overlay::open(dir.path())?;
+        let row = db.rows(12)?.into_iter().find(|x| x.kind == 0).unwrap();
+        assert_eq!(row.path, moved.path);
+        assert_eq!((row.attrs, row.created), (34, 123));
+        assert_eq!(db.ranges(&row, 0, 3)?[0].1, b"new");
+        Ok(())
+    }
     #[test]
     fn roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;
