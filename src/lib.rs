@@ -158,10 +158,12 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     } else {
         Mode::parse(&std::env::var("STEAMFS_READ_MODE").unwrap_or("Auto".into()))?
     };
+    let max = reader::ram_limit();
+    ensure!(max >= 32, "Cannot establish a safe 32 MiB RAM budget");
     let cap = if let Some(c) = &control {
-        c.cap
+        c.cap.min(max)
     } else {
-        number("STEAMFS_RAM_MIB", 8192, 32, 8192)?
+        number("STEAMFS_RAM_MIB", max.min(8192), 32, max)?
     };
     let transfers = number("STEAMFS_TRANSFERS", 16, 2, 16)?;
     let check = args[0].starts_with("check");

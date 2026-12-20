@@ -15,6 +15,18 @@ use tokio::sync::{OnceCell, Semaphore};
 use zeroize::Zeroizing;
 
 pub const MIB: usize = 1 << 20;
+const SMALL_FILE: u64 = 256 * 1024;
+
+fn half_mib(total: u64) -> usize {
+    (total / 2 / MIB as u64) as usize
+}
+
+pub fn ram_limit() -> usize {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    half_mib(sys.total_memory())
+}
+
 pub struct Asset {
     pub file: FileData,
     depot: Arc<Depot>,
@@ -58,13 +70,21 @@ struct Entry {
     age: u64,
     cost: usize,
     spec: bool,
+    protected: bool,
+    decoded: usize,
+}
+impl Entry {
+    fn rank(&self) -> (bool, bool, u64) {
+        (!self.spec, self.protected, self.age)
+    }
 }
 #[derive(Default)]
 struct Cache {
     items: HashMap<Vec<u8>, Entry>,
-    // Sort untouched predictions before demand, then oldest access first.
+    // Untouched predictions, ordinary demand, then recent small-file demand.
     // The global clock makes every key unique, including simultaneous reads.
-    order: BTreeMap<(bool, u64), [u8; 20]>,
+    order: BTreeMap<(bool, bool, u64), [u8; 20]>,
+    protected_bytes: usize,
     active: usize,
     bytes: usize,
     budget: usize,
@@ -81,7 +101,22 @@ struct Cache {
     samples: u64,
 }
 impl Cache {
+    // Demotion preserves the original access age. Protection never pins data.
+    fn trim_protection(&mut self) {
+        while self.protected_bytes > self.budget / 2 {
+            let mut recent = self.order.range((true, true, 0)..);
+            let Some((&rank, &id)) = recent.next() else {
+                break;
+            };
+            self.order.remove(&rank);
+            let entry = self.items.get_mut(id.as_slice()).unwrap();
+            entry.protected = false;
+            self.protected_bytes -= entry.decoded;
+            self.order.insert(entry.rank(), id);
+        }
+    }
     fn evict(&mut self, need: usize) -> bool {
+        self.trim_protection();
         self.make_space(need, false)
     }
     fn make_space(&mut self, need: usize, spec: bool) -> bool {
@@ -89,7 +124,7 @@ impl Cache {
             let victim = self
                 .order
                 .iter()
-                .take_while(|((demand, _), _)| !spec || !*demand)
+                .take_while(|((demand, _, _), _)| !spec || !*demand)
                 .find(|(_, id)| Arc::strong_count(&self.items[id.as_slice()].slot) == 1)
                 .map(|(&rank, &id)| (rank, id));
             let Some((rank, id)) = victim else {
@@ -97,20 +132,27 @@ impl Cache {
             };
             self.order.remove(&rank);
             if let Some(old) = self.items.remove(id.as_slice()) {
+                if old.protected {
+                    self.protected_bytes -= old.decoded;
+                }
                 self.bytes -= old.cost;
             }
         }
         true
     }
-    fn reserve(&mut self, c: &ChunkData, spec: bool) -> Option<Arc<Slot>> {
+    fn reserve(&mut self, c: &ChunkData, spec: bool, size: u64) -> Option<Arc<Slot>> {
         let id: [u8; 20] = c.chunk_id.as_slice().try_into().ok()?;
+        let protect = !spec && size <= SMALL_FILE;
         self.clock += 1;
         if let Some(entry) = self.items.get_mut(&c.chunk_id) {
             if spec {
                 return None;
             }
-            self.order.remove(&(!entry.spec, entry.age));
-            self.order.insert((true, self.clock), id);
+            self.order.remove(&entry.rank());
+            if protect && !entry.protected {
+                self.protected_bytes += entry.decoded;
+                entry.protected = true;
+            }
             entry.age = self.clock;
             if entry.slot.get().is_some() {
                 self.hits += 1;
@@ -122,13 +164,20 @@ impl Cache {
                 entry.spec = false;
                 self.useful += 1;
             }
-            return Some(entry.slot.clone());
+            self.order.insert(entry.rank(), id);
+            let slot = entry.slot.clone();
+            self.trim_protection();
+            return Some(slot);
         }
         let cost = c.uncompressed_length as usize + 2 * c.compressed_length as usize;
         if !self.make_space(cost, spec) {
             return None;
         }
-        self.order.insert((!spec, self.clock), id);
+        let decoded = c.uncompressed_length as usize;
+        if protect {
+            self.protected_bytes += decoded;
+        }
+        self.order.insert((!spec, protect, self.clock), id);
         self.active += 1;
         let slot = Arc::new(Slot::new());
         self.items.insert(
@@ -138,9 +187,12 @@ impl Cache {
                 age: self.clock,
                 cost,
                 spec,
+                protected: protect,
+                decoded,
             },
         );
         self.bytes += cost;
+        self.trim_protection();
         if spec {
             self.speculative += 1
         } else {
@@ -198,6 +250,10 @@ impl Reader {
             ((free + c.bytes).saturating_sub(4096 * MIB) * 4 / 5).clamp(32 * MIB, self.maximum);
         if free < 2048 * MIB {
             c.budget = c.budget.min((c.bytes / 2).max(32 * MIB));
+        }
+        let half = half_mib(sys.total_memory()) * MIB;
+        if half >= 32 * MIB {
+            c.budget = c.budget.min(half);
         }
         c.evict(0);
     }
@@ -258,7 +314,10 @@ impl Reader {
                     Err(e) => {
                         cache.errors += 1;
                         if let Some(entry) = cache.items.remove(&c.chunk_id) {
-                            cache.order.remove(&(!entry.spec, entry.age));
+                            cache.order.remove(&entry.rank());
+                            if entry.protected {
+                                cache.protected_bytes -= entry.decoded;
+                            }
                             cache.bytes -= entry.cost
                         }
                         Err(e.to_string())
@@ -274,7 +333,7 @@ impl Reader {
         let existing = {
             let mut cache = self.cache.lock();
             if cache.items.contains_key(&c.chunk_id) {
-                cache.reserve(c, false)
+                cache.reserve(c, false, file.file.total_size)
             } else {
                 None
             }
@@ -285,7 +344,7 @@ impl Reader {
         } else {
             permit = Some(self.limit.acquire().await?);
             loop {
-                if let Some(s) = self.cache.lock().reserve(c, false) {
+                if let Some(s) = self.cache.lock().reserve(c, false, file.file.total_size) {
                     break s;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -317,7 +376,7 @@ impl Reader {
         let Some(c) = file.file.chunks.get(i) else {
             return;
         };
-        let Some(slot) = self.cache.lock().reserve(c, true) else {
+        let Some(slot) = self.cache.lock().reserve(c, true, file.file.total_size) else {
             return;
         };
         let file = file.clone();
@@ -427,6 +486,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const BIG: u64 = 1 << 30;
     fn chunk(i: u32) -> ChunkData {
         let mut chunk_id = vec![0; 20];
         chunk_id[..4].copy_from_slice(&i.to_le_bytes());
@@ -437,16 +497,67 @@ mod tests {
         }
     }
     #[test]
+    fn ram_ceiling_rounds_down() {
+        assert_eq!(half_mib(0), 0);
+        assert_eq!(half_mib(8191 * MIB as u64), 4095);
+        assert_eq!(half_mib(32768 * MIB as u64), 16384);
+    }
+    #[test]
+    fn small_files_survive_a_map_scan() {
+        let mut c = Cache {
+            budget: 8,
+            ..Default::default()
+        };
+        for i in 0..4 {
+            c.reserve(&chunk(i), false, SMALL_FILE).unwrap();
+        }
+        for i in 4..100 {
+            c.reserve(&chunk(i), false, BIG).unwrap();
+        }
+        for i in 0..4 {
+            assert!(c.items.contains_key(&chunk(i).chunk_id));
+        }
+        assert_eq!(c.protected_bytes, 4);
+        assert_eq!(c.bytes, 8);
+        assert_eq!(c.order.len(), 8);
+        assert!(!c.items.contains_key(&chunk(95).chunk_id));
+        assert!(c.reserve(&chunk(101), true, 1).is_none());
+        c.budget = 2;
+        assert!(c.evict(0));
+        assert_eq!(c.protected_bytes, 1);
+        assert!(c.items.contains_key(&chunk(3).chunk_id));
+    }
+    #[test]
+    fn shared_chunk_promotes_only_on_small_file_demand() {
+        let mut c = Cache {
+            budget: 4,
+            ..Default::default()
+        };
+        c.reserve(&chunk(0), true, 1).unwrap();
+        assert_eq!(c.protected_bytes, 0);
+        c.reserve(&chunk(0), false, SMALL_FILE + 1).unwrap();
+        assert_eq!(c.protected_bytes, 0);
+        c.reserve(&chunk(0), false, 1).unwrap();
+        c.reserve(&chunk(0), false, BIG).unwrap();
+        assert_eq!(c.protected_bytes, 1);
+        assert_eq!(c.order.len(), 1);
+        for i in 1..5 {
+            c.reserve(&chunk(i), false, 1).unwrap();
+        }
+        assert_eq!(c.protected_bytes, 2);
+        assert!(!c.items.contains_key(&chunk(0).chunk_id));
+    }
+    #[test]
     fn protected_reads_and_promotion() {
         let mut c = Cache {
             budget: 3,
             ..Default::default()
         };
-        let pinned = c.reserve(&chunk(0), false).unwrap();
-        c.reserve(&chunk(1), true).unwrap();
-        c.reserve(&chunk(2), true).unwrap();
-        c.reserve(&chunk(1), false).unwrap();
-        c.reserve(&chunk(3), false).unwrap();
+        let pinned = c.reserve(&chunk(0), false, BIG).unwrap();
+        c.reserve(&chunk(1), true, BIG).unwrap();
+        c.reserve(&chunk(2), true, BIG).unwrap();
+        c.reserve(&chunk(1), false, BIG).unwrap();
+        c.reserve(&chunk(3), false, BIG).unwrap();
         assert_eq!(c.useful, 1);
         assert!(c.items.contains_key(&chunk(1).chunk_id));
         assert!(!c.items.contains_key(&chunk(2).chunk_id));
@@ -464,8 +575,8 @@ mod tests {
             budget: 1,
             ..Default::default()
         };
-        c.reserve(&chunk(1), false).unwrap();
-        assert!(c.reserve(&chunk(2), true).is_none());
+        c.reserve(&chunk(1), false, BIG).unwrap();
+        assert!(c.reserve(&chunk(2), true, BIG).is_none());
         assert_eq!(c.order.len(), 1);
         assert!(c.items.contains_key(&chunk(1).chunk_id));
     }
@@ -479,11 +590,11 @@ mod tests {
                 ..Default::default()
             };
             for i in 0..8192 {
-                c.reserve(&chunk(i), false).unwrap();
+                c.reserve(&chunk(i), false, BIG).unwrap();
             }
             let start = std::time::Instant::now();
             for i in 8192..10240 {
-                c.reserve(&chunk(i), false).unwrap();
+                c.reserve(&chunk(i), false, BIG).unwrap();
             }
             results.push(start.elapsed());
             assert_eq!(c.items.len(), 8192);

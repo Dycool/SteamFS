@@ -51,7 +51,9 @@ SteamFS asks Steam for game information in batches and prepares directory listin
 
 ## How storage works
 
-A small read can require a complete encrypted, compressed SteamPipe chunk. SteamFS shares in-flight requests, verifies decoded lengths, checksums and manifest chunk IDs, and copies only requested ranges. Automatic read prediction starts with nearby chunks, follows sequential streams or repeating strides and backs off on unrelated jumps. The RAM window adjusts to available memory, with a configurable ceiling from 32 MiB to 8 GiB. This limit covers the reader's budget. Windows caching, paging, network buffers, the game and other process allocations are separate.
+A small read can require a complete encrypted, compressed SteamPipe chunk. SteamFS shares in-flight requests, verifies decoded lengths, checksums and manifest chunk IDs, and copies only requested ranges. Automatic read prediction starts with nearby chunks, follows sequential streams or repeating strides and backs off on unrelated jumps. The RAM window adjusts to available memory, with a configurable ceiling from 32 MiB to 50% of physical RAM, rounded down to whole MiB. The default is the smaller of 8 GiB and that ceiling. This limit covers the reader's budget. Windows caching, paging, network buffers, the game and other process allocations are separate.
+
+Demand reads from files up to 256 KiB stay cached preferentially, so a large map scan can reuse the rest of the cache without immediately discarding small assets. See [small-file cache policy and test procedure](docs/SMALL_FILE_CACHE.md).
 
 SteamFS has no SSD download cache. The only installed-game comparison is an opt-in test. App writes under `Files` go into a per-profile SQLite database in `%LOCALAPPDATA%\SteamFS\overlays`. Treat that directory as save data. Back it up while unmounted. A changed base manifest can prevent reuse of partial changes. SteamFS refuses to combine those changes with mismatched content.
 
@@ -80,7 +82,7 @@ Run `SteamFS.exe` without arguments for the dashboard. The same executable accep
 | `mount 730 2347770 U:` | Single read-only depot at the root |
 | `check-game 730 U:` or `check 730 2347770 U:` | Mount read-only, sample 4 KiB and unmount |
 
-Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32–8192), `STEAMFS_TRANSFERS` (2–16), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
+Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32 to half of physical RAM in MiB), `STEAMFS_TRANSFERS` (2–16), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
 
 ## Build
 

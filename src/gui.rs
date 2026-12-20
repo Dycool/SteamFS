@@ -114,6 +114,7 @@ struct Desktop {
     connection: Option<crate::Connection>,
     drive: char,
     cap: usize,
+    max_cap: usize,
     stats: Stats,
     uptime: Duration,
     speed: VecDeque<f32>,
@@ -183,6 +184,7 @@ impl Desktop {
             ColorImage::from_rgba_unmultiplied([256, 256], ICON),
             Default::default(),
         );
+        let max_cap = crate::reader::ram_limit();
         Self {
             logo,
             tray: None,
@@ -197,7 +199,8 @@ impl Desktop {
             renew: false,
             connection: None,
             drive: 'S',
-            cap: 8192,
+            cap: max_cap.min(8192),
+            max_cap,
             stats: Stats::default(),
             uptime: Duration::ZERO,
             speed: VecDeque::new(),
@@ -387,12 +390,12 @@ impl Desktop {
                         ui.selectable_value(&mut self.drive, c, format!("{c}:\\"));
                     }
                 });
-            ui.label(hint("Adaptive RAM limit"));
+            ui.label(hint("Adaptive RAM limit (max 50%)"));
             ComboBox::from_id_salt("ram")
                 .width(242.)
                 .selected_text(memory(self.cap))
                 .show_ui(ui, |ui| {
-                    for size in [32, 128, 256, 512, 1024, 2048, 4096, 8192] {
+                    for size in ram_choices(self.max_cap) {
                         ui.selectable_value(&mut self.cap, size, memory(size));
                     }
                 });
@@ -574,8 +577,20 @@ impl Desktop {
         });
     }
 }
+fn ram_choices(max: usize) -> Vec<usize> {
+    let mut choices = Vec::new();
+    for size in [32, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+        if size < max {
+            choices.push(size);
+        }
+    }
+    if max >= 32 {
+        choices.push(max);
+    }
+    choices
+}
 fn memory(mib: usize) -> String {
-    if mib >= 1024 {
+    if mib >= 1024 && mib.is_multiple_of(1024) {
         format!("{} GiB", mib / 1024)
     } else {
         format!("{mib} MiB")
@@ -967,6 +982,14 @@ mod tests {
             assert_eq!(d.renew, reason == steam::SessionEnd::SignedOut);
             assert_eq!(d.error, reason.message());
         }
+    }
+    #[test]
+    fn ram_menu_respects_physical_limit() {
+        assert!(ram_choices(31).is_empty());
+        assert_eq!(ram_choices(32), [32]);
+        assert_eq!(ram_choices(200), [32, 128, 200]);
+        assert_eq!(memory(8191), "8191 MiB");
+        assert_eq!(memory(16384), "16 GiB");
     }
     #[test]
     fn tray_quit_waits_for_unmount() {
