@@ -363,9 +363,7 @@ impl Reader {
                     }
                     Err(e) => {
                         cache.errors += 1;
-                        if !stream
-                            && let Some(entry) = cache.items.remove(&c.chunk_id)
-                        {
+                        if !stream && let Some(entry) = cache.items.remove(&c.chunk_id) {
                             cache.order.remove(&entry.rank());
                             if entry.protected {
                                 cache.protected_bytes -= entry.decoded;
