@@ -634,6 +634,8 @@ impl Depot {
             .lock()
             .finish(lane, network, c.compressed_length, result.is_ok());
         let raw = result?;
+        #[cfg(test)]
+        assert_eq!(raw.len(), c.compressed_length as usize);
         let chunk = c.clone();
         let key = self.key.clone();
         let start = Instant::now();

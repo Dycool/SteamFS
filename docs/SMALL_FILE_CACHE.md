@@ -13,17 +13,20 @@ The budget includes decoded chunk data and estimated transfer scratch space. Win
 ## Eviction order
 
 1. Unused prefetches are first to go. New predictions cannot displace demand reads.
-2. Ordinary demand chunks are next, oldest access first.
-3. Chunks requested from files up to and including 256 KiB are last, oldest access first. Classification uses the entire manifest file size. A 4 KiB random read in a huge VPK bypasses retention.
+2. Demand chunks from files of at least 128 MiB are next, oldest access first.
+3. Ordinary demand chunks are next, oldest access first.
+4. Chunks requested from files up to and including 256 KiB are last, oldest access first. Classification uses the entire manifest file size.
 
 The last group can protect up to half of the current reader budget in decoded bytes. Older entries above that allowance return to ordinary demand with their original age. There is no fixed reservation. Eligible files can occupy the entire cache when no small files are active. In-flight and actively used chunks remain protected from eviction in every group. Shared chunks count once and gain priority on a small-file demand hit.
 
 ## Files of 64 MiB or more
 
-Bypassed reads skip speculative transfers and the retained chunk cache. Concurrent callers share a temporary verified transfer by chunk ID. The last caller releases it, including on failure or cancellation. Temporary buffers count toward the reader budget and can still displace cached entries under pressure. Independent requests may fetch the same chunk repeatedly. Windows can still cache filesystem pages.
+There is no speculative download for these files. Each request fetches only missing SteamPipe chunks that intersect the requested range. Concurrent callers share the transfer. SteamFS verifies and retains each decoded chunk in the adaptive RAM window and copies only requested bytes. A chunk shared with a higher-priority file is promoted on demand. Eviction or unmount releases the data. Windows can still cache filesystem pages.
 
 ## Testing
 
 Run `cargo test --release reader::tests` for priority, retention and queue checks. With a saved Steam login, run `cargo test --release --lib cs2_launch_cache_probe -- --ignored --nocapture` for a live reader comparison. Set `STEAMFS_COMPARE_TRANSFERS=1` to include mixed archive and short reads at 16, 32 and 64 slots. These measurements exclude the filesystem and game startup.
+
+For a metadata-only replay, set `STEAMFS_READ_TRACE` to a UTF-8 TSV file and run the live probe above. Use one row per request with decimal byte offset, byte length and game-relative path, without a header. The probe compares compressed demand bytes with and without archive reuse, assuming unlimited retention, serial requests and no background downloads. It skips unmatched paths. The old model counts concurrent duplicate requests separately, so savings can be overstated. This is a traffic estimate, not a launch timer.
 
 For game comparisons, close the game and unmount between runs. Keep the RAM limit, launch path and game content the same. Time the same launch and level load several times per setting. Check the drive counters to confirm the game actually used SteamFS.

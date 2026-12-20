@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 pub const MIB: usize = 1 << 20;
 pub(crate) const LARGE_FILE: u64 = 64 * MIB as u64;
+pub(crate) const LOW_PRIORITY_FILE: u64 = 128 * MIB as u64;
 pub(crate) const SMALL_FILE: u64 = 256 * 1024;
 
 fn half_mib(total: u64) -> usize {
@@ -72,20 +73,20 @@ struct Entry {
     cost: usize,
     spec: bool,
     protected: bool,
+    low_priority: bool,
     decoded: usize,
 }
 impl Entry {
-    fn rank(&self) -> (bool, bool, u64) {
-        (!self.spec, self.protected, self.age)
+    fn rank(&self) -> (bool, bool, bool, u64) {
+        (!self.spec, self.protected, !self.low_priority, self.age)
     }
 }
 #[derive(Default)]
 struct Cache {
     items: HashMap<Vec<u8>, Entry>,
-    flights: HashMap<[u8; 20], (Arc<Slot>, usize)>,
-    // Untouched predictions, ordinary demand, then recent small-file demand.
+    // Predictions, low-priority archives, normal demand, protected small reads.
     // The global clock makes every key unique, including simultaneous reads.
-    order: BTreeMap<(bool, bool, u64), [u8; 20]>,
+    order: BTreeMap<(bool, bool, bool, u64), [u8; 20]>,
     protected_bytes: usize,
     active: usize,
     bytes: usize,
@@ -102,54 +103,11 @@ struct Cache {
     decode: u64,
     samples: u64,
 }
-// Only concurrent callers share these slots. No completed entry enters the LRU.
-struct Flight<'a> {
-    cache: &'a Mutex<Cache>,
-    id: [u8; 20],
-    slot: Option<Arc<Slot>>,
-}
-impl<'a> Flight<'a> {
-    fn join(cache: &'a Mutex<Cache>, chunk: &ChunkData, admit: bool) -> Option<Self> {
-        let id: [u8; 20] = chunk.chunk_id.as_slice().try_into().ok()?;
-        let cost = chunk.uncompressed_length as usize + 2 * chunk.compressed_length as usize;
-        let mut c = cache.lock();
-        let slot = if let Some(existing) = c.flights.get(&id) {
-            existing.0.clone()
-        } else {
-            if !admit || !c.make_space(cost, false) {
-                return None;
-            }
-            c.bytes += cost;
-            c.active += 1;
-            c.misses += 1;
-            let slot = Arc::new(Slot::new());
-            c.flights.insert(id, (slot.clone(), cost));
-            slot
-        };
-        Some(Self {
-            cache,
-            id,
-            slot: Some(slot),
-        })
-    }
-}
-impl Drop for Flight<'_> {
-    fn drop(&mut self) {
-        let mut cache = self.cache.lock();
-        // Release under the same lock as join, even on cancellation or error.
-        drop(self.slot.take());
-        if Arc::strong_count(&cache.flights[&self.id].0) == 1 {
-            let (_, cost) = cache.flights.remove(&self.id).unwrap();
-            cache.bytes -= cost;
-            cache.active -= 1;
-        }
-    }
-}
 impl Cache {
     // Demotion preserves the original access age. Protection never pins data.
     fn trim_protection(&mut self) {
         while self.protected_bytes > self.budget / 2 {
-            let mut recent = self.order.range((true, true, 0)..);
+            let mut recent = self.order.range((true, true, false, 0)..);
             let Some((&rank, &id)) = recent.next() else {
                 break;
             };
@@ -169,7 +127,7 @@ impl Cache {
             let victim = self
                 .order
                 .iter()
-                .take_while(|((demand, _, _), _)| !spec || !*demand)
+                .take_while(|((demand, _, _, _), _)| !spec || !*demand)
                 .find(|(_, id)| Arc::strong_count(&self.items[id.as_slice()].slot) == 1)
                 .map(|(&rank, &id)| (rank, id));
             let Some((rank, id)) = victim else {
@@ -194,9 +152,10 @@ impl Cache {
     }
     fn reserve(&mut self, c: &ChunkData, spec: bool, size: u64) -> Option<Arc<Slot>> {
         let id: [u8; 20] = c.chunk_id.as_slice().try_into().ok()?;
-        if size >= LARGE_FILE {
+        if spec && size >= LARGE_FILE {
             return None;
         }
+        let low_priority = size >= LOW_PRIORITY_FILE;
         let protect = !spec && size <= SMALL_FILE;
         self.clock += 1;
         if let Some(entry) = self.items.get_mut(&c.chunk_id) {
@@ -204,6 +163,8 @@ impl Cache {
                 return None;
             }
             self.order.remove(&entry.rank());
+            // A shared chunk keeps the highest demand priority it has earned.
+            entry.low_priority &= low_priority;
             if protect && !entry.protected {
                 self.protected_bytes += entry.decoded;
                 entry.protected = true;
@@ -232,7 +193,8 @@ impl Cache {
         if protect {
             self.protected_bytes += decoded;
         }
-        self.order.insert((!spec, protect, self.clock), id);
+        self.order
+            .insert((!spec, protect, !low_priority, self.clock), id);
         self.active += 1;
         let slot = Arc::new(Slot::new());
         self.items.insert(
@@ -243,6 +205,7 @@ impl Cache {
                 cost,
                 spec,
                 protected: protect,
+                low_priority,
                 decoded,
             },
         );
@@ -302,16 +265,11 @@ impl Transfers {
         };
         Ok((bulk, self.total.clone().acquire_owned().await?))
     }
-    fn speculative(&self, size: u64) -> Option<(Option<Permit>, Permit, Permit, Permit)> {
-        let bulk = if size >= LARGE_FILE {
-            Some(self.archives.clone().try_acquire_owned().ok()?)
-        } else {
-            None
-        };
+    fn speculative(&self) -> Option<(Permit, Permit, Permit)> {
         let bg = self.background.clone().try_acquire_owned().ok()?;
         let shared = self.shared.clone().try_acquire_owned().ok()?;
         let mut slots = self.total.clone().try_acquire_many_owned(3).ok()?;
-        Some((bulk, bg, shared, slots.split(1)?))
+        Some((bg, shared, slots.split(1)?))
     }
 }
 pub struct Reader {
@@ -397,14 +355,12 @@ impl Reader {
             .get_or_init(|| async {
                 let data = file.depot.fetch(c).await;
                 let mut cache = self.cache.lock();
-                let stream = file.file.total_size >= LARGE_FILE;
-                if !stream {
-                    cache.active -= 1;
-                    if let Some(e) = cache.items.get_mut(&c.chunk_id) {
-                        let scratch = e.cost - c.uncompressed_length as usize;
-                        e.cost -= scratch;
-                        cache.bytes -= scratch;
-                    }
+
+                cache.active -= 1;
+                if let Some(e) = cache.items.get_mut(&c.chunk_id) {
+                    let scratch = e.cost - c.uncompressed_length as usize;
+                    e.cost -= scratch;
+                    cache.bytes -= scratch;
                 }
                 match data {
                     Ok((bytes, network, decode)) => {
@@ -416,7 +372,7 @@ impl Reader {
                     }
                     Err(e) => {
                         cache.errors += 1;
-                        if !stream && let Some(entry) = cache.items.remove(&c.chunk_id) {
+                        if let Some(entry) = cache.items.remove(&c.chunk_id) {
                             cache.order.remove(&entry.rank());
                             if entry.protected {
                                 cache.protected_bytes -= entry.decoded;
@@ -431,40 +387,7 @@ impl Reader {
         result.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
-    async fn stream_part(
-        &self,
-        file: &Asset,
-        c: &ChunkData,
-        start: usize,
-        out: &mut [u8],
-    ) -> Result<()> {
-        let _permit;
-        let flight = if let Some(f) = Flight::join(&self.cache, c, false) {
-            f
-        } else {
-            _permit = self.transfers.demand(file.file.total_size).await?;
-            loop {
-                if let Some(f) = Flight::join(&self.cache, c, true) {
-                    break f;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        let slot = flight.slot.as_ref().unwrap();
-        self.fill(file, c, slot).await.map_err(anyhow::Error::msg)?;
-        let bytes = slot
-            .get()
-            .and_then(|v| v.as_ref().ok())
-            .context("Missing streamed chunk")?;
-        let data = bytes.get(start..start + out.len()).context("Short chunk")?;
-        out.copy_from_slice(data);
-        Ok(())
-    }
-
     async fn part(&self, file: &Asset, c: &ChunkData, start: usize, out: &mut [u8]) -> Result<()> {
-        if file.file.total_size >= LARGE_FILE {
-            return self.stream_part(file, c, start, out).await;
-        }
         // A hit or an already admitted transfer never waits behind new work.
         let existing = {
             let mut cache = self.cache.lock();
@@ -519,7 +442,7 @@ impl Reader {
                 }
                 for chunk in &file.file.chunks {
                     let _permit = loop {
-                        if let Some(permit) = self.transfers.speculative(file.file.total_size) {
+                        if let Some(permit) = self.transfers.speculative() {
                             break permit;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -541,7 +464,7 @@ impl Reader {
 
     fn prefetch(self: &Arc<Self>, file: &Arc<Asset>, i: usize) {
         // Claim and release the two demand slots atomically with admission.
-        let Some(permit) = self.transfers.speculative(file.file.total_size) else {
+        let Some(permit) = self.transfers.speculative() else {
             return;
         };
         let Some(c) = file.file.chunks.get(i) else {
@@ -561,9 +484,6 @@ impl Reader {
     // WinFsp can flush unmodified pages on truncate. Never fetch data just
     // to decide whether to skip a writeback.
     pub fn matches(&self, file: &Asset, mut offset: u64, mut bytes: &[u8]) -> bool {
-        if file.file.total_size >= LARGE_FILE {
-            return false;
-        }
         let cache = self.cache.lock();
         while !bytes.is_empty() {
             let Some(c) = file.file.chunks.get(file.index(offset)) else {
@@ -686,9 +606,9 @@ mod tests {
         let waiting = t.demand(LARGE_FILE);
         tokio::pin!(waiting);
         assert!(futures::poll!(&mut waiting).is_pending());
-        let a = t.speculative(100_000).unwrap();
-        let b = t.speculative(100_000).unwrap();
-        assert!(t.speculative(100_000).is_none());
+        let a = t.speculative().unwrap();
+        let b = t.speculative().unwrap();
+        assert!(t.speculative().is_none());
         let small = t.demand(100_000).now_or_never().unwrap()?;
         let other = t.demand(SMALL_FILE).now_or_never().unwrap()?;
         assert_eq!(t.total.available_permits(), 0);
@@ -704,7 +624,6 @@ mod tests {
             ..Default::default()
         };
         assert!(c.warm_slot(&chunk(1), LARGE_FILE).is_none());
-        assert!(c.reserve(&chunk(1), false, LARGE_FILE).is_none());
         assert!(c.reserve(&chunk(1), true, LARGE_FILE + 1).is_none());
         let slot = c.warm_slot(&chunk(1), LARGE_FILE - 1).unwrap();
         assert!(c.warm_slot(&chunk(1), 10).is_none());
@@ -718,22 +637,30 @@ mod tests {
         assert_eq!(c.items.len(), 2);
     }
     #[test]
-    fn bypass_releases_on_last_reader() {
-        let cache = Mutex::new(Cache {
-            budget: 1,
+    fn archive_chunks_share_slots_and_evict_in_priority_order() {
+        let mut c = Cache {
+            budget: 3,
             ..Default::default()
-        });
-        let a = Flight::join(&cache, &chunk(1), true).unwrap();
-        let b = Flight::join(&cache, &chunk(1), false).unwrap();
-        assert_eq!(cache.lock().misses, 1);
-        assert!(Flight::join(&cache, &chunk(2), true).is_none());
-        drop(a);
-        assert_eq!(cache.lock().bytes, 1);
-        drop(b);
-        assert!(Flight::join(&cache, &chunk(1), false).is_none());
-        let c = cache.lock();
-        assert_eq!((c.bytes, c.active), (0, 0));
-        assert!(c.items.is_empty() && c.order.is_empty() && c.flights.is_empty());
+        };
+        c.reserve(&chunk(1), false, LOW_PRIORITY_FILE - 1).unwrap();
+        let a = c.reserve(&chunk(2), false, LOW_PRIORITY_FILE).unwrap();
+        let b = c.reserve(&chunk(2), false, LOW_PRIORITY_FILE).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(c.misses, 2);
+        drop((a, b));
+        c.reserve(&chunk(3), false, LOW_PRIORITY_FILE + 1).unwrap();
+        c.reserve(&chunk(4), false, LARGE_FILE).unwrap();
+        assert!(!c.items.contains_key(&chunk(2).chunk_id));
+        // A smaller file sharing chunk 3 promotes it permanently to normal priority.
+        c.reserve(&chunk(3), false, LARGE_FILE).unwrap();
+        c.reserve(&chunk(3), false, LOW_PRIORITY_FILE).unwrap();
+        c.reserve(&chunk(5), false, LOW_PRIORITY_FILE).unwrap();
+        assert!(!c.items.contains_key(&chunk(1).chunk_id));
+        c.budget = 2;
+        assert!(c.evict(0));
+        assert!(c.items.contains_key(&chunk(3).chunk_id));
+        assert!(c.items.contains_key(&chunk(4).chunk_id));
+        assert_eq!(c.order.len(), 2);
     }
     #[test]
     fn ram_ceiling_rounds_down() {

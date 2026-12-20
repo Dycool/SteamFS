@@ -1260,7 +1260,7 @@ mod tests {
     #[test]
     #[ignore = "live SteamFS login, downloads a sample of CS2 game chunks"]
     fn cs2_launch_cache_probe() -> anyhow::Result<()> {
-        use crate::reader::{LARGE_FILE, MIB};
+        use crate::reader::{LARGE_FILE, LOW_PRIORITY_FILE, MIB};
         let rt = tokio::runtime::Runtime::new()?;
         let session = Arc::new(rt.block_on(Session::connect(crate::steam::SignIn::Saved, None))?);
         let make = || {
@@ -1283,6 +1283,53 @@ mod tests {
             .values()
             .filter_map(|n| n.read().asset.clone())
             .collect();
+        // Replay offsets against actual compressed chunk boundaries without fetching game data.
+        if let Some(trace) = std::env::var_os("STEAMFS_READ_TRACE") {
+            let paths: std::collections::HashMap<_, _> = assets
+                .iter()
+                .map(|a| (a.file.file_name.replace('\\', "/").to_lowercase(), &a.file))
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let (mut requests, mut hits, mut skipped, mut old_wire, mut wire, mut ram) =
+                (0, 0, 0, 0u64, 0u64, 0u64);
+            for line in std::fs::read_to_string(trace)?.lines() {
+                let mut fields = line.splitn(3, '\t');
+                let offset = fields.next().context("offset")?.parse::<u64>()?;
+                let end = offset.saturating_add(fields.next().context("length")?.parse::<u64>()?);
+                let path = fields
+                    .next()
+                    .context("path")?
+                    .replace('\\', "/")
+                    .to_lowercase();
+                let Some(f) = paths.get(&path) else {
+                    skipped += 1;
+                    continue;
+                };
+                let first = f
+                    .chunks
+                    .partition_point(|c| c.offset + u64::from(c.uncompressed_length) <= offset);
+                let mut hit = true;
+                for c in f.chunks[first..].iter().take_while(|c| c.offset < end) {
+                    let fresh = seen.insert(&c.chunk_id);
+                    if fresh || f.total_size >= LARGE_FILE {
+                        old_wire += u64::from(c.compressed_length);
+                    }
+                    if fresh {
+                        hit = false;
+                        wire += u64::from(c.compressed_length);
+                        ram += u64::from(c.uncompressed_length);
+                    }
+                }
+                requests += 1;
+                hits += usize::from(hit);
+            }
+            println!(
+                "Unlimited demand replay: {requests} matched, {skipped} unmatched, {hits} full hits, {} chunks, {old_wire} old bytes, {wire} new bytes, {ram} decoded bytes",
+                seen.len()
+            );
+            ensure!(requests > 0 && !seen.is_empty());
+            return Ok(());
+        }
         if std::env::var_os("STEAMFS_COMPARE_TRANSFERS").is_some() {
             use futures::{StreamExt, stream};
             let archive = assets
@@ -1337,10 +1384,7 @@ mod tests {
             .collect();
         files.truncate(16);
         ensure!(files.len() >= 4);
-        let large = assets
-            .iter()
-            .find(|f| f.file.total_size >= LARGE_FILE)
-            .context("No archive")?;
+
         println!(
             "{} files, {} eligible, {} sample files",
             assets.len(),
@@ -1371,14 +1415,54 @@ mod tests {
         let before = reader.snapshot();
         assert_eq!(expected, sample(&reader)?);
         assert_eq!(reader.snapshot().misses, before.misses);
-        let mut buf = [0; 4096];
-        for i in 1..=2 {
-            let start = std::time::Instant::now();
-            rt.block_on(reader.read(large, 1024, &mut buf))?;
-            println!("Archive read {i} {:?}", start.elapsed());
-            let after = reader.snapshot();
-            assert_eq!(after.bytes, before.bytes);
-            assert_eq!(after.misses, before.misses + i);
+        for range in [LARGE_FILE..LOW_PRIORITY_FILE, LOW_PRIORITY_FILE..u64::MAX] {
+            let large = assets
+                .iter()
+                .find(|f| {
+                    range.contains(&f.file.total_size)
+                        && f.file.chunks.len() > 2
+                        && f.file.chunks[0].uncompressed_length >= 5120
+                        && f.file.chunks[1].uncompressed_length >= 2048
+                        && f.file.chunks[0].chunk_id != f.file.chunks[1].chunk_id
+                })
+                .context("No archive in size class")?;
+            let chunks = &large.file.chunks;
+            for (offset, n) in [(1024, 1), (chunks[1].offset - 2048, 2)] {
+                let r = make();
+                let mut first = [0; 4096];
+                let mut second = [0; 4096];
+                let start = std::time::Instant::now();
+                rt.block_on(r.read(large, offset, &mut first))?;
+                let cold = start.elapsed();
+                let once = r.snapshot();
+                let start = std::time::Instant::now();
+                rt.block_on(r.read(large, offset, &mut second))?;
+                println!(
+                    "Archive {} bytes: cold {cold:?}, repeat {:?}",
+                    large.file.total_size,
+                    start.elapsed()
+                );
+                let twice = r.snapshot();
+                assert_eq!(first, second);
+                assert_eq!(once.misses, n as u64);
+                assert_eq!(
+                    once.wire,
+                    chunks[..n]
+                        .iter()
+                        .map(|c| u64::from(c.compressed_length))
+                        .sum::<u64>()
+                );
+                assert_eq!(twice.hits, n as u64);
+                println!(
+                    "4096 bytes at {offset}, {n} of {} chunks, {} compressed bytes",
+                    chunks.len(),
+                    once.wire
+                );
+                assert_eq!(
+                    (once.wire, once.misses, once.bytes),
+                    (twice.wire, twice.misses, twice.bytes)
+                );
+            }
         }
         Ok(())
     }
