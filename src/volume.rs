@@ -423,6 +423,24 @@ impl Volume {
         recent.push_back((app, list.clone()));
         Ok(list)
     }
+    pub fn preview(&self, app: u32) -> anyhow::Result<()> {
+        ensure!(self.overlay.is_none() && self.roots.is_empty());
+        self.runtime.block_on(self.session.prime(&[app]))?;
+        let dir = self.session.install_dir(app).context("No app info")?;
+        ensure!(clean(&dir) && !dir.contains('\\'), "Invalid install folder");
+        let prefix = format!(r"SteamLibrary\steamapps\common\{dir}");
+        let mut tree = self.tree.write();
+        let mut path = prefix.as_str();
+        while !path.is_empty() {
+            tree.insert(key(path), item(path, Row::empty(0, String::new(), 1)));
+            path = parent(path);
+        }
+        drop(tree);
+        let details = self.load(app, &prefix, None)?;
+        ensure!(details.restricted == 0, "Restricted depots in preview");
+        println!(r"Read-only preview: {prefix}");
+        Ok(())
+    }
     pub fn load(&self, app: u32, prefix: &str, only: Option<u32>) -> anyhow::Result<Details> {
         let crate::steam::Content {
             depots,
@@ -745,7 +763,7 @@ impl FileSystemContext for Drive {
     }
     fn open(&self, n: &U16CStr, _: u32, access: u32, info: &mut OpenFileInfo) -> Result<Node> {
         let node = self.browse(&path(n)?, access)?;
-        if self.overlay.is_none() && access & 0x10006 != 0 {
+        if self.overlay.is_none() && access & 0x10156 != 0 {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
         *info.as_mut() = node.read().info();

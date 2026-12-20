@@ -140,6 +140,7 @@ struct Job {
     size: u64,
 }
 struct Plan {
+    install: String,
     jobs: Vec<Job>,
     executables: Vec<String>,
 }
@@ -183,7 +184,15 @@ impl Plan {
             }
         }
 
-        Self { jobs, executables }
+        let install = appinfo["config"]["installdir"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        Self {
+            install,
+            jobs,
+            executables,
+        }
     }
 }
 pub struct Access {
@@ -380,6 +389,9 @@ impl Session {
             self.plans.write().entry(id).or_insert(plan);
         }
         Ok(())
+    }
+    pub fn install_dir(&self, app: u32) -> Option<String> {
+        self.plans.read().get(&app).map(|p| p.install.clone())
     }
     pub fn version(&self, app: u32) -> Option<Vec<(u32, u64)>> {
         self.plans.read().get(&app).map(|p| {

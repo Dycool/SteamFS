@@ -58,7 +58,7 @@ SteamFS has no SSD download cache. The only installed-game comparison is an opt-
 ### Current limits
 
 - Automatic selection targets public-branch Windows x64 base depots and English content. DLC, shared depots, symlinks, launchers, DRM, anti-cheat, updates and Steam Cloud behavior are not guaranteed. A failed manifest lookup can be retried after three seconds.
-- The write overlay supports byte ranges, create, append, truncate, file replacement, deletion and empty directory operations. Cross-game moves, moving populated directories and full NTFS security semantics are unsupported.
+- The write overlay supports byte ranges, create, append, truncate, file replacement, deletion, same-game directory moves, basic attributes and timestamps. Cross-game moves and per-file NTFS ACLs are unsupported.
 - The Rust preview starts with empty RAM and no saved launch history. The old experimental profile replay and game-specific warmups are unavailable. Existing profile files are left untouched.
 - The **60-second first launch** goal remains open. See [measurements and methodology](docs/RUST_BENCHMARKS.md) and [the concurrency explanation](docs/COLD_START_CONCURRENCY.md).
 
@@ -103,3 +103,13 @@ SteamFS source is [MIT licensed](LICENSE). Third-party components retain their l
 [WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp)
 
 SteamFS is an independent project. Steam and Counter-Strike are trademarks of Valve Corporation.
+
+## Steam client and protected layout
+
+The dashboard delegates CS2 to Steam, which chooses its registered copy or offers installation. This does not certify VAC compatibility on a streamed drive.
+
+Run `SteamFS.exe preview 730 T:` with an unused letter. It reads the install directory from Steam product info and mounts the selected base depots under `T:\SteamLibrary\steamapps\common\<installdir>`. It opens no save database, exposes no local changes, and rejects writes including update staging. Stop with `SteamFS.exe unmount T:`.
+
+This layout experiment does not create app manifests, edit libraryfolders.vdf or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. Keep the writable game mount out of Steam Storage.
+
+For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\Title [AppID]\Files"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.

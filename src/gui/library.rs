@@ -196,7 +196,16 @@ impl Library {
                         ),
                     );
                 }
-                if data.executables.is_empty() {
+                if game.id == 730 {
+                    ui.label("Secure matchmaking requires a Steam-managed installation.");
+                    if ui.button("Play CS2 via Steam").clicked()
+                        && let Err(e) = Command::new("explorer.exe")
+                            .arg("steam://rungameid/730")
+                            .spawn()
+                    {
+                        self.error = e.to_string();
+                    }
+                } else if data.executables.is_empty() {
                     ui.label(
                         "No unmodified Windows launch target was found. Check Files in Explorer.",
                     );

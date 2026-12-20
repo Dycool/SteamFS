@@ -28,7 +28,7 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
     );
     Ok(value)
 }
-const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
+const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
 
 pub fn start() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -133,7 +133,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     }
     let (app, depot, drive) = match args.as_slice() {
         ["library" | "unmount", d] => (None, None, *d),
-        ["game" | "check-game", a, d] => (Some(a.parse()?), None, *d),
+        ["game" | "check-game" | "preview", a, d] => (Some(a.parse()?), None, *d),
         ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
         _ => bail!("{USAGE}"),
     };
@@ -165,7 +165,8 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     };
     let transfers = number("STEAMFS_TRANSFERS", 16, 2, 16)?;
     let check = args[0].starts_with("check");
-    let writable = depot.is_none() && !check;
+    let preview = args[0] == "preview";
+    let writable = depot.is_none() && !check && !preview;
     println!("Rust SteamFS {mode:?}, RAM ceiling {cap} MiB, {transfers} slots");
     let method = if qr { SignIn::Once } else { SignIn::Saved };
     let setup = async {
@@ -174,7 +175,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
             None => Arc::new(Session::connect(method, events).await?),
         };
         let games = match app {
-            Some(id) if depot.is_none() => vec![(id, String::from("App"))],
+            Some(id) if depot.is_none() && !preview => vec![(id, String::from("App"))],
             Some(_) => vec![],
             None => {
                 let catalog = steam::while_signed_in(&session.status, session.games()).await;
@@ -229,7 +230,9 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     if let Some(id) = app {
         // With indefinite file-info caching Windows may keep the first volume
         // size until a write. Publish single-game sizes before mounting.
-        if let Some(depot) = depot {
+        if preview {
+            fs.preview(id)?;
+        } else if let Some(depot) = depot {
             fs.load(id, "", Some(depot))?;
         } else {
             fs.inspect(&volume::folder(id, "App"))?;
