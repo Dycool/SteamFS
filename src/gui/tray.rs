@@ -223,7 +223,8 @@ impl Action {
 }
 
 pub struct Tray {
-    icon: TrayIcon,
+    icon: Option<TrayIcon>,
+    menu: Menu,
     actions: mpsc::Receiver<Action>,
     pub minimize: CheckMenuItem,
     pub startup: CheckMenuItem,
@@ -276,12 +277,10 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &exit,
         ])?;
-        let icon = TrayIconBuilder::new()
-            .with_tooltip("SteamFS")
-            .with_menu_on_left_click(false)
-            .with_menu(Box::new(menu))
-            .with_icon(Icon::from_rgba(ICON.to_vec(), 256, 256)?)
-            .build()?;
+        let icon = minimize
+            .is_checked()
+            .then(|| Self::make_icon(&menu))
+            .transpose()?;
         let (tx, actions) = mpsc::channel();
         let wake = ctx.clone();
         let clicks = tx.clone();
@@ -307,6 +306,7 @@ impl Tray {
         }));
         Ok(Self {
             icon,
+            menu,
             actions,
             minimize,
             startup,
@@ -319,6 +319,35 @@ impl Tray {
             previous: String::new(),
             instance,
         })
+    }
+    fn make_icon(menu: &Menu) -> Result<TrayIcon> {
+        Ok(TrayIconBuilder::new()
+            .with_tooltip("SteamFS")
+            .with_menu_on_left_click(false)
+            .with_menu(Box::new(menu.clone()))
+            .with_icon(Icon::from_rgba(ICON.to_vec(), 256, 256)?)
+            .build()?)
+    }
+    pub fn enabled(&self) -> bool {
+        self.icon.is_some()
+    }
+    pub fn sync_icon(&mut self) -> Result<()> {
+        if self.minimize.is_checked() != self.enabled() {
+            self.previous.clear();
+            if self.minimize.is_checked() {
+                match Self::make_icon(&self.menu) {
+                    Ok(icon) => self.icon = Some(icon),
+                    Err(e) => {
+                        self.minimize.set_checked(false);
+                        self.setting(Action::Minimize)?;
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.icon = None;
+            }
+        }
+        Ok(())
     }
     pub fn next(&self) -> Option<Action> {
         self.actions.try_recv().ok()
@@ -344,6 +373,7 @@ impl Tray {
     }
     pub fn sync(&mut self, app: &Desktop) {
         self.startup.set_enabled(!app.all_games);
+        let Some(icon) = &self.icon else { return };
         let mounted = app.phase == Phase::Mounted;
         let idle = app.phase == Phase::Idle;
         let status = match app.phase {
@@ -371,7 +401,7 @@ impl Tray {
             return;
         }
         self.previous = key;
-        let _ = self.icon.set_tooltip(Some(format!("SteamFS  ·  {status}")));
+        let _ = icon.set_tooltip(Some(format!("SteamFS  ·  {status}")));
         self.summary.set_text(status);
         self.sign.set_enabled(idle);
         self.sign.set_text(if app.saved {

@@ -28,9 +28,8 @@
 
 ### Windows tray
 
-Close the dashboard with **X** to keep SteamFS and the mounted drive running. Click the tray icon or launch SteamFS again to reopen the dashboard. Right-click the icon for drive status, sign-in, mounting, the game library, Explorer and **Quit SteamFS**. Quitting with a mounted drive asks you to confirm unmounting. If the tray is unavailable, keep the dashboard open.
-
-- **Minimize to tray** makes the minimize button hide the window too. By default it minimizes to the taskbar.
+- With **Minimize to tray** off, there is no tray icon. Minimize sends SteamFS to the taskbar and **X** quits. If a drive is mounted, SteamFS asks before unmounting and quitting.
+- With **Minimize to tray** on, both minimize and **X** hide the dashboard and keep the drive mounted. Click the tray icon or launch SteamFS again to reopen it. The tray menu includes **Quit SteamFS**. Turning the option off while hidden restores the dashboard.
 - **Start with Windows** is off by default. Enable it in Settings or the tray menu to run `SteamFS.exe --tray` at Windows sign-in. If the drive was mounted at shutdown, SteamFS tries to restore it using the saved login and drive settings. Unmounting clears this request. Selecting **All games** turns off Windows startup and disables both startup controls. Steam’s own startup settings are untouched. Turn it off before moving or deleting the executable.
 
 ### Steam account

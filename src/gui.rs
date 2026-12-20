@@ -84,8 +84,8 @@ pub fn run(quiet: bool) -> Result<()> {
             tray::load_settings(&mut app);
             match Tray::new(&cc.egui_ctx, instance) {
                 Ok(tray) => {
+                    app.hidden = quiet && tray.enabled();
                     app.tray = Some(tray);
-                    app.hidden = quiet;
                     app.initial_hide = quiet;
                     if quiet
                         && app.saved
@@ -546,6 +546,11 @@ impl Desktop {
                         }
                     }
                 }
+                ui.label(hint(if t.minimize.is_checked() {
+                    "Minimize and close both hide SteamFS in the tray."
+                } else {
+                    "Minimize to the taskbar. Close to quit SteamFS."
+                }));
                 ui.label(hint(if self.all_games {
                     "Start with Windows is unavailable in All games mode."
                 } else {
@@ -884,16 +889,32 @@ impl Desktop {
             }
         }
         if self.tray.is_some() {
+            if let Some(t) = self.tray.as_mut()
+                && let Err(e) = t.sync_icon()
+            {
+                self.error = e.to_string();
+            }
+            let enabled = self.tray.as_ref().is_some_and(Tray::enabled);
             if self.initial_hide {
                 self.initial_hide = false;
-                self.hide(ctx);
+                if enabled {
+                    self.hide(ctx);
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
             }
             if ctx.input(|i| i.viewport().close_requested()) {
+                if !enabled && self.phase == Phase::Idle {
+                    self.exiting = true;
+                    return;
+                }
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.hide(ctx);
-            } else if !self.hidden
-                && self.tray.as_ref().is_some_and(|t| t.minimize.is_checked())
-                && ctx.input(|i| i.viewport().minimized == Some(true))
+                if enabled {
+                    self.hide(ctx);
+                } else {
+                    self.action(ctx, Action::Exit);
+                }
+            } else if enabled && !self.hidden && ctx.input(|i| i.viewport().minimized == Some(true))
             {
                 self.hide(ctx);
             }
@@ -904,6 +925,12 @@ impl Desktop {
                 self.action(ctx, action);
             }
             if let Some(mut tray) = self.tray.take() {
+                if let Err(e) = tray.sync_icon() {
+                    self.error = e.to_string();
+                }
+                if self.hidden && !tray.enabled() {
+                    self.show(ctx);
+                }
                 tray.sync(self);
                 self.tray = Some(tray);
             }
@@ -1177,7 +1204,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let instance = tray::Instance::acquire(dir.path(), false).unwrap().unwrap();
         let mut d = Desktop::new(&ctx);
-        d.tray = Some(Tray::new(&ctx, instance).unwrap());
+        let mut tray = Tray::new(&ctx, instance).unwrap();
+        tray.minimize.set_checked(true);
+        tray.sync_icon().unwrap();
+        assert!(tray.enabled());
+        d.tray = Some(tray);
         d.phase = Phase::Mounted;
         let mut input = RawInput::default();
         input
@@ -1195,6 +1226,23 @@ mod tests {
         assert!(d.hidden && !d.stop.load(Ordering::Relaxed));
         d.action(&ctx, Action::Show);
         assert!(!d.hidden && d.phase == Phase::Mounted);
+        d.tray.as_ref().unwrap().minimize.set_checked(false);
+        let close = || {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+            input
+        };
+        let _ = ctx.run_ui(close(), |ui| d.tick(ui.ctx()));
+        assert!(!d.tray.as_ref().unwrap().enabled());
+        assert!(!d.hidden && d.confirm && d.quit && !d.exiting);
+        d.phase = Phase::Idle;
+        let _ = ctx.run_ui(close(), |ui| d.tick(ui.ctx()));
+        assert!(d.exiting && !d.hidden);
     }
     #[test]
     fn settings_fit_and_keep_typed_transfer_limit() {
