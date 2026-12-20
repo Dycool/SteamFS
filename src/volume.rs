@@ -386,6 +386,11 @@ impl Volume {
                 if self.shared(root).is_none() {
                     self.sizes.lock().insert(root.app, (index.bytes, true));
                 }
+                if !self.common.is_empty() && index.top.0.is_empty() {
+                    // A package grant may have no readable Windows content.
+                    // Keep the reason in Library, omit the empty Explorer entry.
+                    self.tree.write().remove(&key(&root.prefix));
+                }
                 self.publish_record(root, &index.version, index.bytes);
                 state.index = Some(index.clone());
                 state.failure = None;
@@ -499,12 +504,17 @@ impl Volume {
             if !parts.next()?.eq_ignore_ascii_case("SteamLibrary") {
                 return None;
             }
-            if !parts.next()?.eq_ignore_ascii_case("steamapps")
-                || !parts.next()?.eq_ignore_ascii_case("common")
-            {
+            if !parts.next()?.eq_ignore_ascii_case("steamapps") {
                 return None;
             }
-            let dir = self.common.get(&key(parts.next()?))?.first()?;
+            let kind = parts.next()?;
+            let dir = self
+                .common
+                .get(&key(&format!(
+                    r"SteamLibrary\steamapps\{kind}\{}",
+                    parts.next()?
+                )))?
+                .first()?;
             return Some((self.roots.get(dir)?, parts.next().unwrap_or("")));
         }
         let (game, part) = p.split_once('\\')?;
@@ -539,6 +549,9 @@ impl Volume {
         self.excluded = libraries.filter(|l| l.registered).map(|l| {
             if prefer {
                 self.local_records = l.paths.clone();
+                for app in l.paths.keys() {
+                    l.select_installed(&self.session, *app);
+                }
                 Default::default()
             } else {
                 l.installed.clone()
@@ -577,10 +590,11 @@ impl Volume {
             r"SteamLibrary\steamapps\shadercache",
             r"SteamLibrary\steamapps\compatdata",
             r"SteamLibrary\steamapps\common",
+            r"SteamLibrary\steamapps\music",
             r"SteamLibrary\steamapps\downloading",
             r"SteamLibrary\steamapps\workshop",
         ] {
-            let protected = matches!(name(path), "common" | "downloading" | "workshop");
+            let protected = matches!(name(path), "common" | "music" | "downloading" | "workshop");
             if let Some(node) = map.get(&key(path)) {
                 ensure!(node.read().row.kind == 1, "File conflicts with {path}");
             }
@@ -601,9 +615,15 @@ impl Volume {
                 .install_dir(r.app)
                 .filter(|s| clean(s) && !s.contains('\\'))
                 .unwrap_or_else(|| name(parent(&r.prefix)).to_owned());
-            let group = self.common.entry(key(&install)).or_default();
+            let kind = if self.session.music(r.app) {
+                "music"
+            } else {
+                "common"
+            };
+            r.prefix = format!(r"SteamLibrary\steamapps\{kind}\{install}");
+            let group = self.common.entry(key(&r.prefix)).or_default();
             group.push(dir.clone());
-            r.prefix = format!(r"SteamLibrary\steamapps\common\{install}");
+
             if group.len() > 1 {
                 continue;
             }
@@ -792,6 +812,19 @@ impl Volume {
         self.sizes.lock().insert(app, (added, true));
         Ok(details)
     }
+    pub fn folder_visible(&self, dir: &str) -> bool {
+        self.game_path(dir)
+            .is_some_and(|p| self.tree.read().contains_key(&key(p)))
+    }
+    pub fn game_exit(&self) {
+        for plan in self.preloads.lock().values_mut() {
+            if let Some(task) = plan.task.take() {
+                task.abort();
+            }
+            plan.record = None;
+            plan.started = None;
+        }
+    }
     pub fn preload(&self, app: u32, exe: Option<&str>) {
         let mut plans = self.preloads.lock();
         let Some(plan) = plans.get_mut(&app) else {
@@ -860,7 +893,7 @@ impl Volume {
     }
     fn shared(&self, root: &Root) -> Option<&Vec<String>> {
         self.common
-            .get(&key(name(&root.prefix)))
+            .get(&key(&root.prefix))
             .filter(|group| group.len() > 1)
     }
     fn load_game(&self, root: &Root) -> anyhow::Result<Details> {
@@ -1113,11 +1146,7 @@ impl FileSystemContext for Drive {
     }
     fn get_volume_info(&self, out: &mut VolumeInfo) -> Result<()> {
         out.set_volume_label("SteamFS");
-        out.free_size = if self.common.is_empty() {
-            self.overlay.as_ref().map_or(0, Overlay::free_space)
-        } else {
-            0
-        };
+        out.free_size = self.overlay.as_ref().map_or(0, Overlay::free_space);
         out.total_size = out.free_size.saturating_add(self.usage().0);
         Ok(())
     }
@@ -1212,7 +1241,6 @@ impl FileSystemContext for Drive {
                 }
                 let asset = f.asset.as_ref().ok_or(STATUS_IO_DEVICE_ERROR)?;
                 if !f.modified
-                    && asset.file.total_size >= crate::reader::LARGE_FILE
                     && let Some(tx) = self
                         .preloads
                         .lock()

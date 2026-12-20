@@ -64,6 +64,86 @@ fn startup(enable: bool) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn remember_mount(app: Option<&Desktop>) -> std::io::Result<()> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PREFS)?;
+    if let Some(app) = app.filter(|a| !a.all_games) {
+        key.set_value(
+            "ResumeMount",
+            &format!(
+                "{} {} {} {}",
+                app.drive, app.all_games, app.cap, app.transfers
+            ),
+        )
+    } else {
+        match key.delete_value("ResumeMount") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+}
+fn parse_mount(value: &str) -> Option<(char, bool, usize, usize)> {
+    let mut fields = value.split_whitespace();
+    let drive = fields.next()?.parse().ok()?;
+    let all = fields.next()?.parse().ok()?;
+    let cap = fields.next()?.parse().ok()?;
+    let slots = fields.next()?.parse().ok()?;
+    (('D'..='Z').contains(&drive)
+        && cap >= 32
+        && (16..=512).contains(&slots)
+        && fields.next().is_none())
+    .then_some((drive, all, cap, slots))
+}
+pub(super) fn save_settings(app: &Desktop) -> std::io::Result<()> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PREFS)?;
+    key.set_value(
+        "DriveSettings",
+        &format!(
+            "{} {} {} {} {} {}",
+            app.drive,
+            app.all_games,
+            app.cap,
+            app.transfers,
+            app.priorities.high,
+            app.priorities.normal
+        ),
+    )
+}
+pub(super) fn load_settings(app: &mut Desktop) {
+    let Ok(value) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(PREFS)
+        .and_then(|k| k.get_value::<String, _>("DriveSettings"))
+    else {
+        return;
+    };
+    let Some((head, normal)) = value.rsplit_once(' ') else {
+        return;
+    };
+    let Some((head, high)) = head.rsplit_once(' ') else {
+        return;
+    };
+    if let Some((drive, _, cap, slots)) = parse_mount(head) {
+        if super::available_drives().contains(&drive) {
+            app.drive = drive;
+        }
+        app.cap = cap.min(app.max_cap);
+        app.transfers = slots;
+        let p = crate::reader::Priorities {
+            high: high.parse().unwrap_or_default(),
+            normal: normal.parse().unwrap_or_default(),
+        };
+        if p.valid() {
+            app.priorities = p;
+        }
+    }
+}
+pub(super) fn resume() -> Option<(char, bool, usize, usize)> {
+    let value = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(PREFS)
+        .ok()?
+        .get_value::<String, _>("ResumeMount")
+        .ok()?;
+    parse_mount(&value).filter(|(_, all, _, _)| !*all)
+}
 fn minimize_setting() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(PREFS)
@@ -146,7 +226,7 @@ pub struct Tray {
     icon: TrayIcon,
     actions: mpsc::Receiver<Action>,
     pub minimize: CheckMenuItem,
-    startup: CheckMenuItem,
+    pub startup: CheckMenuItem,
     sign: MenuItem,
     mount: MenuItem,
     unmount: MenuItem,
@@ -263,6 +343,7 @@ impl Tray {
         }
     }
     pub fn sync(&mut self, app: &Desktop) {
+        self.startup.set_enabled(!app.all_games);
         let mounted = app.phase == Phase::Mounted;
         let idle = app.phase == Phase::Idle;
         let status = match app.phase {
@@ -310,6 +391,23 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_settings_are_validated() {
+        assert_eq!(parse_mount("S true 16383 64"), Some(('S', true, 16383, 64)));
+        assert_eq!(
+            parse_mount("S false 16383 512"),
+            Some(('S', false, 16383, 512))
+        );
+        for bad in [
+            "C false 32 16",
+            "S true 0 16",
+            "S true 32 513",
+            "S false 32 15",
+            "S false",
+        ] {
+            assert!(parse_mount(bad).is_none());
+        }
+    }
     #[test]
     fn startup_quotes() {
         assert_eq!(

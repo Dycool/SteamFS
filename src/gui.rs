@@ -36,6 +36,7 @@ pub struct Control {
     pub cap: usize,
     pub all_games: bool,
     pub transfers: usize,
+    pub priorities: crate::reader::Priorities,
     pub connection: Option<crate::Connection>,
 }
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
@@ -80,11 +81,23 @@ pub fn run(quiet: bool) -> Result<()> {
         },
         Box::new(move |cc| {
             let mut app = Desktop::new(&cc.egui_ctx);
+            tray::load_settings(&mut app);
             match Tray::new(&cc.egui_ctx, instance) {
                 Ok(tray) => {
                     app.tray = Some(tray);
                     app.hidden = quiet;
                     app.initial_hide = quiet;
+                    if quiet
+                        && app.saved
+                        && app.driver
+                        && let Some((drive, all, cap, slots)) = tray::resume()
+                    {
+                        app.drive = drive;
+                        app.all_games = all;
+                        app.cap = cap.min(app.max_cap);
+                        app.transfers = slots;
+                        app.start(false);
+                    }
                 }
                 Err(e) => app.error = format!("Tray unavailable. Keep this window open. {e}"),
             }
@@ -120,6 +133,8 @@ struct Desktop {
     all_games: bool,
     transfers: usize,
     max_cap: usize,
+    settings: bool,
+    priorities: crate::reader::Priorities,
     stats: Stats,
     uptime: Duration,
     speed: VecDeque<f32>,
@@ -203,9 +218,14 @@ impl Desktop {
             saved: steam::session_path().is_ok_and(|p| p.is_file()),
             renew: false,
             connection: None,
-            drive: 'S',
+            drive: available_drives()
+                .into_iter()
+                .min_by_key(|c| (*c != 'S', *c))
+                .unwrap_or('S'),
             all_games: false,
             transfers: 32,
+            settings: false,
+            priorities: Default::default(),
             cap: max_cap.min(8192),
             max_cap,
             stats: Stats::default(),
@@ -243,6 +263,7 @@ impl Desktop {
             cap: self.cap,
             all_games: self.all_games,
             transfers: self.transfers,
+            priorities: self.priorities,
             connection: self.connection.take(),
         };
         let args = if sign_in {
@@ -303,6 +324,11 @@ impl Desktop {
                     self.library = Library::new(self.drive, games, view);
                     if self.phase != Phase::Stopping {
                         self.phase = Phase::Mounted;
+                        if self.tray.is_some()
+                            && let Err(e) = tray::remember_mount(Some(self))
+                        {
+                            self.error = format!("Cannot save startup drive: {e}");
+                        }
                     }
                 }
                 Ok(Event::Sample(s, t)) => {
@@ -349,6 +375,10 @@ impl Desktop {
                         }
                         _ => {}
                     }
+                    if self.tray.is_some() && matches!(self.phase, Phase::Mounted | Phase::Stopping)
+                    {
+                        let _ = tray::remember_mount(None);
+                    }
                     self.phase = Phase::Idle;
                     self.qr = None;
                     self.rx = None;
@@ -370,6 +400,13 @@ impl Desktop {
         ui.set_width(242.);
         ui.label(title("Steam account", 18.));
         let idle = self.phase == Phase::Idle;
+        let free = available_drives();
+        if idle
+            && !free.contains(&self.drive)
+            && let Some(&next) = free.first()
+        {
+            self.drive = next;
+        }
         ui.add_enabled_ui(idle, |ui| {
             ui.label(hint(if self.renew {
                 "Sign in again to continue"
@@ -401,31 +438,13 @@ impl Desktop {
             ui.label(title("Virtual drive", 18.));
             ui.horizontal(|ui|{
                 ui.selectable_value(&mut self.all_games,false,"Not installed").on_hover_text("Only games not installed on another Steam drive");
-                ui.selectable_value(&mut self.all_games,true,"All games").on_hover_text("Exit Steam before mounting or unmounting. Temporarily reserve local manifests for complete duplicates.");
+                if ui.selectable_value(&mut self.all_games,true,"All games").on_hover_text("Exit Steam before mounting or unmounting. Selecting this disables Start with Windows.").changed() && let Some(t)=&self.tray && t.startup.is_checked(){
+                    t.startup.set_checked(false);
+                    if let Err(e)=t.setting(Action::Startup){self.all_games=false;self.error=e.to_string();}
+                }
             });
             if idle && self.all_games { ui.label(hint("Exit Steam before mounting or unmounting.")); }
-            ui.label(hint("Drive letter"));
-            ComboBox::from_id_salt("drive")
-                .width(242.)
-                .selected_text(format!("{}:\\", self.drive))
-                .show_ui(ui, |ui| {
-                    for c in 'D'..='Z' {
-                        ui.selectable_value(&mut self.drive, c, format!("{c}:\\"));
-                    }
-                });
-            ui.label(hint("Adaptive RAM limit (max 50%)"));
-            ComboBox::from_id_salt("ram")
-                .width(242.)
-                .selected_text(memory(self.cap))
-                .show_ui(ui, |ui| {
-                    for size in ram_choices(self.max_cap) {
-                        ui.selectable_value(&mut self.cap, size, memory(size));
-                    }
-                });
-            ui.label(hint("Simultaneous chunk transfers"));
-            ui.spacing_mut().slider_width = 184.;
-            ui.add(eframe::egui::Slider::new(&mut self.transfers, 2..=64))
-                .on_hover_text("Maximum concurrent downloads. Unmount to change this limit.");
+            ui.label(hint(format!("{}:   ·   {}   ·   {} transfers",self.drive,memory(self.cap),self.transfers)));
         });
         if let Some((bytes, ready, total)) = self.library.usage() {
             ui.label(hint("Library size"));
@@ -447,7 +466,7 @@ impl Desktop {
             .add_enabled(
                 self.phase != Phase::Stopping
                     && !self.library.busy()
-                    && (!idle || self.driver && self.saved && !self.renew),
+                    && (!idle || !free.is_empty() && self.driver && self.saved && !self.renew),
                 Button::new(title(action, 16.).color(INK))
                     .fill(if self.phase == Phase::Mounted {
                         WARN
@@ -503,6 +522,124 @@ impl Desktop {
             );
         }
     }
+    fn settings_panel(&mut self, ui: &mut Ui) {
+        let before = (self.drive, self.cap, self.transfers, self.priorities);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(title("Windows", 18.));
+            if let Some(t) = &self.tray {
+                for (item, label, action) in [
+                    (&t.startup, "Start with Windows", Action::Startup),
+                    (&t.minimize, "Minimize to tray", Action::Minimize),
+                ] {
+                    let mut enabled = item.is_checked();
+                    if ui
+                        .add_enabled(
+                            !self.all_games || !matches!(action, Action::Startup),
+                            Checkbox::new(&mut enabled, label),
+                        )
+                        .changed()
+                    {
+                        item.set_checked(enabled);
+                        if let Err(e) = t.setting(action) {
+                            self.error = e.to_string();
+                        }
+                    }
+                }
+                ui.label(hint(if self.all_games {
+                    "Start with Windows is unavailable in All games mode."
+                } else {
+                    "At sign-in, restore the drive if it was mounted at shutdown."
+                }));
+            } else {
+                ui.label(hint("Tray unavailable"));
+            }
+        });
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(title("Drive and transfers", 18.));
+            if self.phase != Phase::Idle {
+                ui.label(hint("Unmount to change these settings."));
+            }
+            ui.add_enabled_ui(self.phase == Phase::Idle, |ui| {
+                ui.label(hint("Drive letter"));
+                ComboBox::from_id_salt("drive")
+                    .width(242.)
+                    .selected_text(
+                        if self.phase == Phase::Idle && available_drives().is_empty() {
+                            "No free letters".to_owned()
+                        } else {
+                            format!("{}:\\", self.drive)
+                        },
+                    )
+                    .show_ui(ui, |ui| {
+                        for c in available_drives() {
+                            ui.selectable_value(&mut self.drive, c, format!("{c}:\\"));
+                        }
+                    });
+                ui.label(hint("Adaptive RAM limit (max 50%)"));
+                ComboBox::from_id_salt("ram")
+                    .width(242.)
+                    .selected_text(memory(self.cap))
+                    .show_ui(ui, |ui| {
+                        for size in ram_choices(self.max_cap) {
+                            ui.selectable_value(&mut self.cap, size, memory(size));
+                        }
+                    });
+
+                ui.label(hint("Simultaneous chunk transfers"));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 242.;
+                    let mut slider = self.transfers.min(64);
+                    if ui
+                        .add(eframe::egui::Slider::new(&mut slider, 16..=64).show_value(false))
+                        .changed()
+                    {
+                        self.transfers = slider;
+                    }
+                    ui.add(
+                        DragValue::new(&mut self.transfers)
+                            .range(16..=512)
+                            .update_while_editing(false),
+                    );
+                    ui.label(hint("16–512"));
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(title("Cache priority", 18.));
+                    if ui.small_button("Reset limits").clicked() {
+                        self.priorities = Default::default();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([36., 36.], Label::new("High"));
+                    ui.add(
+                        DragValue::new(&mut self.priorities.high)
+                            .range(1..=self.priorities.normal - 1)
+                            .suffix(" MiB")
+                            .update_while_editing(false),
+                    );
+                    ui.add_space(12.);
+                    ui.add_sized([36., 36.], Label::new("Low"));
+                    ui.add(
+                        DragValue::new(&mut self.priorities.normal)
+                            .range(self.priorities.high + 1..=u32::MAX as usize)
+                            .suffix(" MiB")
+                            .update_while_editing(false),
+                    );
+                });
+                ui.label(hint(format!(
+                    "Normal priority from {} to {} MiB",
+                    self.priorities.high, self.priorities.normal
+                )));
+            });
+        });
+        if before != (self.drive, self.cap, self.transfers, self.priorities)
+            && let Err(e) = tray::save_settings(self)
+        {
+            self.error = e.to_string();
+        }
+    }
     fn dashboard(&self, ui: &mut Ui) {
         let s = self.stats;
         card().show(ui, |ui| {
@@ -534,15 +671,19 @@ impl Desktop {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(title("RAM window", 18.));
+                if s.pressure {
+                    ui.colored_label(WARN, "Memory pressure")
+                        .on_hover_text("RAM limit reduced until memory use recovers.");
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(format!(
-                        "{} / {} MiB",
-                        s.bytes / MIB,
-                        if s.limit == 0 {
+                        "{} / {}",
+                        memory(s.bytes / MIB),
+                        memory(if s.limit == 0 {
                             self.cap
                         } else {
                             s.limit / MIB
-                        }
+                        })
                     ));
                 });
             });
@@ -604,6 +745,12 @@ impl Desktop {
         });
     }
 }
+fn available_drives() -> Vec<char> {
+    let used = winsafe::GetLogicalDrives();
+    ('D'..='Z')
+        .filter(|&d| used != 0 && used & (1u32 << (d as u8 - b'A')) == 0)
+        .collect()
+}
 fn ram_choices(max: usize) -> Vec<usize> {
     let mut choices = Vec::new();
     for size in [
@@ -621,6 +768,8 @@ fn ram_choices(max: usize) -> Vec<usize> {
 fn memory(mib: usize) -> String {
     if mib >= 1024 && mib.is_multiple_of(1024) {
         format!("{} GiB", mib / 1024)
+    } else if mib >= 1024 {
+        format!("{:.2} GiB", mib as f64 / 1024.)
     } else {
         format!("{mib} MiB")
     }
@@ -662,6 +811,7 @@ impl Desktop {
         match action {
             Action::Show => self.show(ctx),
             Action::Library if self.phase == Phase::Mounted => {
+                self.settings = false;
                 self.library.visible = true;
                 self.show(ctx);
             }
@@ -688,6 +838,11 @@ impl Desktop {
                     }
                     Phase::Mounting | Phase::Signing if self.quit => self.cancel(),
                     _ => {}
+                }
+            }
+            Action::Startup if self.all_games => {
+                if let Some(t) = &self.tray {
+                    t.startup.set_checked(false);
                 }
             }
             Action::Startup | Action::Minimize => {
@@ -811,19 +966,32 @@ impl Desktop {
                             }
                         });
                     });
-                    if self.phase == Phase::Mounted {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.library.visible, false, "Activity");
-                            ui.selectable_value(
-                                &mut self.library.visible,
-                                true,
-                                format!("Library  ·  {}", self.games),
-                            );
-                            if self.library.busy() {
-                                ui.label(hint(self.library.status()));
-                            }
-                        });
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(!self.settings && !self.library.visible, "Activity")
+                            .clicked()
+                        {
+                            self.settings = false;
+                            self.library.visible = false;
+                        }
+                        if self.phase == Phase::Mounted
+                            && ui
+                                .selectable_label(
+                                    !self.settings && self.library.visible,
+                                    format!("Library  ·  {}", self.games),
+                                )
+                                .clicked()
+                        {
+                            self.settings = false;
+                            self.library.visible = true;
+                        }
+                        if ui.selectable_label(self.settings, "Settings").clicked() {
+                            self.settings = true;
+                        }
+                        if self.library.busy() {
+                            ui.label(hint(self.library.status()));
+                        }
+                    });
                     ui.add_space(8.);
                     if !self.driver {
                         Frame::new()
@@ -855,7 +1023,9 @@ impl Desktop {
                         });
                         ui.add_space(4.);
                         ui.vertical(|ui| {
-                            if self.phase == Phase::Mounted && self.library.visible {
+                            if self.settings {
+                                self.settings_panel(ui);
+                            } else if self.phase == Phase::Mounted && self.library.visible {
                                 self.library.show(ui);
                             } else {
                                 self.dashboard(ui)
@@ -922,6 +1092,7 @@ impl Desktop {
                                 Ok(()) => {
                                     self.connection = None;
                                     self.saved = false;
+                                    let _=tray::remember_mount(None);
                                     self.renew = false;
                                 }
                                 Err(e) => self.error = e.to_string(),
@@ -981,7 +1152,7 @@ mod tests {
         assert!(ram_choices(31).is_empty());
         assert_eq!(ram_choices(32), [32]);
         assert_eq!(ram_choices(200), [32, 128, 200]);
-        assert_eq!(memory(8191), "8191 MiB");
+        assert_eq!(memory(8191), "8.00 GiB");
         assert_eq!(memory(16384), "16 GiB");
     }
     #[test]
@@ -1024,6 +1195,31 @@ mod tests {
         assert!(d.hidden && !d.stop.load(Ordering::Relaxed));
         d.action(&ctx, Action::Show);
         assert!(!d.hidden && d.phase == Phase::Mounted);
+    }
+    #[test]
+    fn settings_fit_and_keep_typed_transfer_limit() {
+        let ctx = Context::default();
+        let mut d = Desktop::new(&ctx);
+        d.settings = true;
+        d.transfers = 512;
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(956., 684.))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| d.draw(ui));
+            let mut found = false;
+            for shape in output.shapes {
+                if let Shape::Text(t) = shape.shape
+                    && t.galley.text().starts_with("Normal priority")
+                {
+                    assert!(t.visual_bounding_rect().bottom() < 684.);
+                    found = true;
+                }
+            }
+            assert!(found);
+            assert_eq!(d.transfers, 512);
+        }
     }
     #[test]
     fn dashboard_fits_window() {

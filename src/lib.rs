@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod driver;
 mod gui;
+mod lifecycle;
 mod overlay;
 mod predict;
 mod reader;
@@ -28,7 +29,7 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
     );
     Ok(value)
 }
-const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
+const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | audit S: | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
 
 pub fn start() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -132,7 +133,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         return Ok(());
     }
     let (app, depot, drive) = match args.as_slice() {
-        ["library" | "unmount", d] => (None, None, *d),
+        ["library" | "unmount" | "audit", d] => (None, None, *d),
         ["game" | "check-game" | "preview" | "steam-library", a, d] => (Some(a.parse()?), None, *d),
         ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
         _ => bail!("{USAGE}"),
@@ -151,6 +152,49 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         fs::write(&flag, b"stop")?;
         return Ok(());
     }
+    if args[0] == "audit" {
+        let local = volume::acf::libraries(&drive)?;
+        return rt.block_on(async {
+            let session = Session::connect(SignIn::Saved, None).await?;
+            let games = session.games().await?;
+            println!("{} catalog entries", games.len());
+            let mut ids: Vec<_> = local
+                .installed
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !Path::new(&root)
+                        .join(format!("SteamLibrary/steamapps/appmanifest_{id}.acf"))
+                        .is_file()
+                })
+                .collect();
+            ids.sort_unstable();
+            for batch in ids.chunks(64) {
+                session.prime(batch).await?;
+            }
+            for id in ids {
+                let matched = local.select_installed(&session, id);
+                let status = if !games.iter().any(|g| g.0 == id) {
+                    "Outside catalog"
+                } else if session.version(id).is_none_or(|v| v.is_empty()) {
+                    "No Windows depots"
+                } else if session.install_record(id).is_none() {
+                    "No supported launch or build"
+                } else {
+                    match session.authorize(id, None).await {
+                        Ok(a) if Some(a.version()) == session.version(id) => "Authorized",
+                        Ok(_) => "Partial access",
+                        Err(_) => "Authorization failed",
+                    }
+                };
+                println!(
+                    "{id} {status} (installed set matched: {matched}) {}",
+                    session.install_dir(id).unwrap_or_default()
+                );
+            }
+            Ok(())
+        });
+    }
     ensure!(!Path::new(&root).try_exists()?, "Drive already in use");
     let _fsp = init_driver()?;
     let mode = if control.is_some() {
@@ -167,7 +211,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     };
     let transfers = match &control {
         Some(c) => c.transfers,
-        None => number("STEAMFS_TRANSFERS", 32, 2, 64)?,
+        None => number("STEAMFS_TRANSFERS", 32, 16, 512)?,
     };
     let check = args[0].starts_with("check");
     let layout = args[0] == "steam-library";
@@ -254,7 +298,11 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     };
     let reader = {
         let _guard = rt.enter();
-        Reader::new(mode, cap, transfers)
+        if let Some(c) = &control {
+            Reader::configured(mode, cap, transfers, c.priorities)
+        } else {
+            Reader::new(mode, cap, transfers)
+        }
     };
     let status = session.status.clone();
     let catalog = events.map(|_| games.clone());
@@ -386,6 +434,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         if let Some(tx) = events {
             let _ = tx.send(gui::Event::Mounted(catalog.unwrap_or_default(), view));
         }
+        let mut games = lifecycle::Games::default();
         let mut ended = false;
         while !stop.load(Ordering::Relaxed) {
             if let Some(reason) = *status.borrow() {
@@ -401,15 +450,17 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
                     bail!(reason.message());
                 }
             }
-            if let Some(tx) = events {
-                if tick % 4 == 0
-                    && tx
-                        .send(gui::Event::Sample(reader.snapshot(), start.elapsed()))
-                        .is_err()
-                {
-                    break;
-                }
-                tick += 1;
+            if tick % 4 == 0 {
+                games.poll(&root, &fs, &reader);
+            }
+            tick += 1;
+            if let Some(tx) = events
+                && tick % 4 == 1
+                && tx
+                    .send(gui::Event::Sample(reader.snapshot(), start.elapsed()))
+                    .is_err()
+            {
+                break;
             }
             if fs::read(&flag).is_ok_and(|s| s == b"stop")
                 && let Ok(mut state) = closing.try_lock()

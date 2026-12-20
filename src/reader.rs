@@ -15,8 +15,34 @@ use tokio::sync::{OnceCell, Semaphore};
 use zeroize::Zeroizing;
 
 pub const MIB: usize = 1 << 20;
+#[cfg(test)]
 pub(crate) const LARGE_FILE: u64 = 64 * MIB as u64;
+#[cfg(test)]
 pub(crate) const LOW_PRIORITY_FILE: u64 = 128 * MIB as u64;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Priorities {
+    pub high: usize,
+    pub normal: usize,
+}
+impl Default for Priorities {
+    fn default() -> Self {
+        Self {
+            high: 64,
+            normal: 128,
+        }
+    }
+}
+impl Priorities {
+    pub fn valid(self) -> bool {
+        self.high > 0 && self.high < self.normal && self.normal <= u32::MAX as usize
+    }
+    fn high(self, size: u64) -> bool {
+        size < (self.high * MIB) as u64
+    }
+    fn low(self, size: u64) -> bool {
+        size > (self.normal * MIB) as u64
+    }
+}
 pub(crate) const SMALL_FILE: u64 = 256 * 1024;
 
 fn half_mib(total: u64) -> usize {
@@ -70,6 +96,7 @@ type Slot = OnceCell<Result<Zeroizing<Vec<u8>>, String>>;
 struct Entry {
     slot: Arc<Slot>,
     age: u64,
+    epoch: u64,
     cost: usize,
     spec: bool,
     protected: bool,
@@ -77,16 +104,27 @@ struct Entry {
     decoded: usize,
 }
 impl Entry {
-    fn rank(&self) -> (bool, bool, bool, u64) {
-        (!self.spec, self.protected, !self.low_priority, self.age)
+    fn rank(&self) -> (bool, u64, bool, bool, u64) {
+        (
+            !self.spec,
+            self.epoch,
+            self.protected,
+            !self.low_priority,
+            self.age,
+        )
     }
 }
 #[derive(Default)]
 struct Cache {
+    priorities: Priorities,
+    ticks: u64,
+    pressure_cap: Option<usize>,
+    trim_target: Option<usize>,
+    recovery: u8,
     items: HashMap<Vec<u8>, Entry>,
     // Predictions, low-priority archives, normal demand, protected small reads.
     // The global clock makes every key unique, including simultaneous reads.
-    order: BTreeMap<(bool, bool, bool, u64), [u8; 20]>,
+    order: BTreeMap<(bool, u64, bool, bool, u64), [u8; 20]>,
     protected_bytes: usize,
     active: usize,
     bytes: usize,
@@ -104,18 +142,65 @@ struct Cache {
     samples: u64,
 }
 impl Cache {
-    // Demotion preserves the original access age. Protection never pins data.
+    // Each age group spans twelve memory samples (~12 seconds). Recent
+    // chunks win across tiers. Within a group prefer small files, then LRU.
     fn trim_protection(&mut self) {
         while self.protected_bytes > self.budget / 2 {
-            let mut recent = self.order.range((true, true, false, 0)..);
-            let Some((&rank, &id)) = recent.next() else {
+            let Some((&first, _)) = self.order.range((true, 0, false, false, 0)..).next() else {
+                break;
+            };
+            let Some((&rank, &id)) = self
+                .order
+                .range((true, first.1, true, false, 0)..)
+                .find(|((_, _, protected, _, _), _)| *protected)
+            else {
                 break;
             };
             self.order.remove(&rank);
-            let entry = self.items.get_mut(id.as_slice()).unwrap();
-            entry.protected = false;
-            self.protected_bytes -= entry.decoded;
-            self.order.insert(entry.rank(), id);
+            let e = self.items.get_mut(id.as_slice()).unwrap();
+            e.protected = false;
+            self.protected_bytes -= e.decoded;
+            self.order.insert(e.rank(), id);
+        }
+    }
+    fn rebalance(&mut self, maximum: usize, total: usize, free: usize, overcommitted: bool) {
+        const MIN: usize = 32 * MIB;
+        let ceiling = maximum.min((total / 2).max(MIN));
+        let reserve = (total / 8).clamp(512 * MIB, 4096 * MIB);
+        let safe =
+            (free.saturating_add(self.bytes).saturating_sub(reserve) / 5 * 4).clamp(MIN, ceiling);
+        let pressure = free < reserve || overcommitted;
+        if pressure {
+            // Cut once per episode. If available memory stays critically
+            // low, cut again every five samples instead of immediately refilling.
+            if self.pressure_cap.is_none()
+                || self.recovery == 0
+                || (free < reserve / 2 && self.recovery <= 25)
+            {
+                let cap = if self.budget == 0 {
+                    ceiling
+                } else {
+                    self.budget
+                };
+                self.pressure_cap = Some((cap / 2).max(MIN));
+                self.trim_target = Some(self.bytes / 2);
+                self.recovery = 30;
+            } else if free < reserve / 2 {
+                self.recovery -= 1;
+            } else {
+                self.recovery = 30;
+            }
+        } else if self.recovery > 0 {
+            self.recovery -= 1;
+        } else if let Some(cap) = self.pressure_cap {
+            let next = cap + 256 * MIB;
+            self.pressure_cap = (next < ceiling).then_some(next);
+        }
+        self.budget = safe.min(self.pressure_cap.unwrap_or(ceiling));
+        self.ticks += 1;
+        let target = self.trim_target.unwrap_or(self.budget).min(self.budget);
+        if self.evict(self.budget - target) {
+            self.trim_target = None;
         }
     }
     fn evict(&mut self, need: usize) -> bool {
@@ -127,7 +212,7 @@ impl Cache {
             let victim = self
                 .order
                 .iter()
-                .take_while(|((demand, _, _, _), _)| !spec || !*demand)
+                .take_while(|((demand, _, _, _, _), _)| !spec || !*demand)
                 .find(|(_, id)| Arc::strong_count(&self.items[id.as_slice()].slot) == 1)
                 .map(|(&rank, &id)| (rank, id));
             let Some((rank, id)) = victim else {
@@ -153,8 +238,8 @@ impl Cache {
     fn reserve(&mut self, c: &ChunkData, spec: bool, size: u64) -> Option<Arc<Slot>> {
         let id: [u8; 20] = c.chunk_id.as_slice().try_into().ok()?;
 
-        let low_priority = size >= LOW_PRIORITY_FILE;
-        let protect = !spec && size <= SMALL_FILE;
+        let low_priority = self.priorities.low(size);
+        let protect = !spec && self.priorities.high(size);
         self.clock += 1;
         if let Some(entry) = self.items.get_mut(&c.chunk_id) {
             if spec {
@@ -168,6 +253,7 @@ impl Cache {
                 entry.protected = true;
             }
             entry.age = self.clock;
+            entry.epoch = self.ticks / 12;
             if entry.slot.get().is_some() {
                 self.hits += 1;
                 if entry.spec {
@@ -191,8 +277,10 @@ impl Cache {
         if protect {
             self.protected_bytes += decoded;
         }
-        self.order
-            .insert((!spec, protect, !low_priority, self.clock), id);
+        self.order.insert(
+            (!spec, self.ticks / 12, protect, !low_priority, self.clock),
+            id,
+        );
         self.active += 1;
         let slot = Arc::new(Slot::new());
         self.items.insert(
@@ -200,6 +288,7 @@ impl Cache {
             Entry {
                 slot: slot.clone(),
                 age: self.clock,
+                epoch: self.ticks / 12,
                 cost,
                 spec,
                 protected: protect,
@@ -221,6 +310,7 @@ impl Cache {
 pub struct Stats {
     pub bytes: usize,
     pub limit: usize,
+    pub pressure: bool,
     pub wire: u64,
     pub hits: u64,
     pub misses: u64,
@@ -272,6 +362,7 @@ impl Transfers {
 }
 pub struct Reader {
     cache: Mutex<Cache>,
+    priorities: Priorities,
     transfers: Transfers,
     mode: Mode,
     maximum: usize,
@@ -279,8 +370,20 @@ pub struct Reader {
 }
 impl Reader {
     pub fn new(mode: Mode, cap: usize, parallel: usize) -> Arc<Self> {
+        Self::configured(mode, cap, parallel, Priorities::default())
+    }
+    pub fn configured(
+        mode: Mode,
+        cap: usize,
+        parallel: usize,
+        priorities: Priorities,
+    ) -> Arc<Self> {
         let reader = Arc::new(Self {
-            cache: Mutex::default(),
+            priorities,
+            cache: Mutex::new(Cache {
+                priorities,
+                ..Default::default()
+            }),
             transfers: Transfers::new(parallel),
             mode,
             maximum: cap * MIB,
@@ -291,7 +394,7 @@ impl Reader {
         let weak: Weak<Self> = Arc::downgrade(&reader);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(r) = weak.upgrade() else { break };
                 r.adjust(&mut sys);
             }
@@ -300,24 +403,36 @@ impl Reader {
     }
     fn adjust(&self, sys: &mut sysinfo::System) {
         sys.refresh_memory();
-        let free = sys.available_memory() as usize;
+        // On Windows sysinfo reports commit above physical memory as
+        // used_swap. It is an early pressure signal, not per-process paging.
+        self.cache.lock().rebalance(
+            self.maximum,
+            sys.total_memory() as usize,
+            sys.available_memory() as usize,
+            sys.used_swap() != 0,
+        );
+    }
+    pub fn release_idle(&self) -> bool {
         let mut c = self.cache.lock();
-        c.budget =
-            ((free + c.bytes).saturating_sub(4096 * MIB) * 4 / 5).clamp(32 * MIB, self.maximum);
-        if free < 2048 * MIB {
-            c.budget = c.budget.min((c.bytes / 2).max(32 * MIB));
+        if c.items.values().any(|e| Arc::strong_count(&e.slot) > 1) {
+            return false;
         }
-        let half = half_mib(sys.total_memory()) * MIB;
-        if half >= 32 * MIB {
-            c.budget = c.budget.min(half);
-        }
-        c.evict(0);
+        let old = std::mem::take(&mut c.items);
+        c.order.clear();
+        c.bytes = 0;
+        c.trim_target = None;
+        c.active = 0;
+        c.protected_bytes = 0;
+        drop(c);
+        drop(old);
+        true
     }
     pub fn snapshot(&self) -> Stats {
         let c = self.cache.lock();
         Stats {
             bytes: c.bytes,
             limit: c.budget,
+            pressure: c.pressure_cap.is_some(),
             wire: c.wire,
             hits: c.hits,
             misses: c.misses,
@@ -439,26 +554,22 @@ impl Reader {
         let wanted: std::collections::HashSet<_> = history.iter().copied().collect();
         let mut queue = Vec::new();
         for (f, file) in files.iter().enumerate() {
-            if file.file.total_size < LARGE_FILE {
-                queue.extend((0..file.file.chunks.len()).map(|i| (f, i)));
-            } else if !wanted.is_empty() {
+            let high = self.priorities.high(file.file.total_size);
+            if high || !wanted.is_empty() {
                 for (i, c) in file.file.chunks.iter().enumerate() {
                     if wanted.contains(c.chunk_id.as_slice()) {
                         positions.insert(c.chunk_id.as_slice(), (f, i));
+                    } else if high {
+                        queue.push((f, i));
                     }
                 }
             }
         }
-        let learned = history
+        let mut jobs: Vec<_> = history
             .iter()
-            .filter_map(|id| positions.remove(id.as_slice()));
-        let mut small = queue.into_iter();
-        let mut jobs = Vec::new();
-        for job in learned {
-            jobs.extend(small.by_ref().take(1));
-            jobs.push(job);
-        }
-        jobs.extend(small);
+            .filter_map(|id| positions.remove(id.as_slice()))
+            .collect();
+        jobs.extend(queue);
         let count = jobs.len();
         let completed = std::sync::atomic::AtomicUsize::new(0);
         let work = stream::iter(jobs).for_each_concurrent(self.parallel - 2, |(f, i)| {
@@ -571,7 +682,7 @@ impl Reader {
             .buffer_unordered(self.parallel)
             .collect::<Vec<_>>();
         let predict = async {
-            if file.file.total_size >= LARGE_FILE {
+            if !self.priorities.high(file.file.total_size) {
                 return;
             }
             match prediction {
@@ -609,7 +720,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const BIG: u64 = LARGE_FILE - 1;
+    const BIG: u64 = LARGE_FILE;
     fn chunk(i: u32) -> ChunkData {
         let mut chunk_id = vec![0; 20];
         chunk_id[..4].copy_from_slice(&i.to_le_bytes());
@@ -665,8 +776,8 @@ mod tests {
             ..Default::default()
         };
         c.reserve(&chunk(1), false, LOW_PRIORITY_FILE - 1).unwrap();
-        let a = c.reserve(&chunk(2), false, LOW_PRIORITY_FILE).unwrap();
-        let b = c.reserve(&chunk(2), false, LOW_PRIORITY_FILE).unwrap();
+        let a = c.reserve(&chunk(2), false, LOW_PRIORITY_FILE + 1).unwrap();
+        let b = c.reserve(&chunk(2), false, LOW_PRIORITY_FILE + 1).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(c.misses, 2);
         drop((a, b));
@@ -675,14 +786,79 @@ mod tests {
         assert!(!c.items.contains_key(&chunk(2).chunk_id));
         // A smaller file sharing chunk 3 promotes it permanently to normal priority.
         c.reserve(&chunk(3), false, LARGE_FILE).unwrap();
-        c.reserve(&chunk(3), false, LOW_PRIORITY_FILE).unwrap();
-        c.reserve(&chunk(5), false, LOW_PRIORITY_FILE).unwrap();
+        c.reserve(&chunk(3), false, LOW_PRIORITY_FILE + 1).unwrap();
+        c.reserve(&chunk(5), false, LOW_PRIORITY_FILE + 1).unwrap();
         assert!(!c.items.contains_key(&chunk(1).chunk_id));
         c.budget = 2;
         assert!(c.evict(0));
         assert!(c.items.contains_key(&chunk(3).chunk_id));
         assert!(c.items.contains_key(&chunk(4).chunk_id));
         assert_eq!(c.order.len(), 2);
+    }
+    #[test]
+    fn stale_chunks_yield_to_current_map() {
+        let mut c = Cache {
+            budget: 2,
+            ..Default::default()
+        };
+        c.reserve(&chunk(1), false, 1).unwrap();
+        c.ticks += 12;
+        c.reserve(&chunk(2), false, LOW_PRIORITY_FILE + 1).unwrap();
+        c.reserve(&chunk(3), false, LOW_PRIORITY_FILE + 1).unwrap();
+        assert!(!c.items.contains_key(&chunk(1).chunk_id));
+        let p = Priorities { high: 4, normal: 9 };
+        assert!(p.high(4 * MIB as u64 - 1) && !p.high(4 * MIB as u64));
+        assert!(p.low(9 * MIB as u64 + 1) && !p.low(9 * MIB as u64));
+    }
+    #[test]
+    fn pressure_halves_limit_and_contents_then_waits_to_recover() {
+        let mut c = Cache {
+            budget: 128 * MIB,
+            ..Default::default()
+        };
+        for i in 0..8 {
+            let mut ch = chunk(i);
+            ch.uncompressed_length = 8 * MIB as u32;
+            c.reserve(&ch, false, LARGE_FILE).unwrap();
+        }
+        let sample =
+            |c: &mut Cache, pressure| c.rebalance(128 * MIB, 8192 * MIB, 4096 * MIB, pressure);
+        sample(&mut c, true);
+        assert_eq!((c.budget, c.bytes), (64 * MIB, 32 * MIB));
+        sample(&mut c, true);
+        sample(&mut c, false);
+        assert_eq!(c.budget, 64 * MIB);
+        for _ in 0..31 {
+            sample(&mut c, false);
+        }
+        assert_eq!(c.budget, 128 * MIB);
+        c.rebalance(128 * MIB, 8192 * MIB, 256 * MIB, false);
+        assert_eq!(c.budget, 32 * MIB);
+        assert!(c.bytes <= 16 * MIB);
+    }
+    #[test]
+    fn clearing_waits_for_inflight_read_and_preserves_counters() {
+        let mut cache = Cache {
+            budget: 8,
+            ..Default::default()
+        };
+        let live = cache.reserve(&chunk(1), false, LARGE_FILE).unwrap();
+        let r = Reader {
+            cache: Mutex::new(cache),
+            priorities: Default::default(),
+            transfers: Transfers::new(16),
+            mode: Mode::Auto,
+            maximum: 32 * MIB,
+            parallel: 16,
+        };
+        assert!(!r.release_idle());
+        assert_eq!(r.snapshot().bytes, 1);
+        drop(live);
+        assert!(r.release_idle());
+        assert_eq!(
+            (r.snapshot().bytes, r.snapshot().active, r.snapshot().misses),
+            (0, 0, 1)
+        );
     }
     #[test]
     fn ram_ceiling_rounds_down() {
@@ -723,7 +899,7 @@ mod tests {
         };
         c.reserve(&chunk(0), true, 1).unwrap();
         assert_eq!(c.protected_bytes, 0);
-        c.reserve(&chunk(0), false, SMALL_FILE + 1).unwrap();
+        c.reserve(&chunk(0), false, LARGE_FILE).unwrap();
         assert_eq!(c.protected_bytes, 0);
         c.reserve(&chunk(0), false, 1).unwrap();
         c.reserve(&chunk(0), false, BIG).unwrap();

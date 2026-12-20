@@ -19,6 +19,15 @@ pub(crate) struct Libraries {
     pub(super) paths: HashMap<u32, Vec<PathBuf>>,
 }
 impl Libraries {
+    pub(crate) fn select_installed(&self, session: &crate::steam::Session, app: u32) -> bool {
+        self.paths
+            .get(&app)
+            .and_then(|v| v.first())
+            .is_some_and(|p| {
+                p.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
+                    && KeyValue::load_text(p).is_ok_and(|kv| session.select_installed(app, &kv))
+            })
+    }
     pub fn filter(&self, games: &mut Vec<(u32, String)>, all: bool) {
         if !all {
             games.retain(|(id, _)| !self.installed.contains(id));
@@ -211,7 +220,7 @@ fn encode(
     for &(id, gid, bytes) in &record.depots {
         data.push_str(&format!("        \"{id}\"\n        {{\n            \"manifest\" \"{gid}\"\n            \"size\" \"{bytes}\"\n        }}\n"));
     }
-    data.push_str("    }\n    \"UserConfig\"\n    {\n        \"language\" \"english\"\n    }\n    \"MountedConfig\"\n    {\n        \"language\" \"english\"\n    }\n}\n");
+    data.push_str(&format!("    }}\n    \"UserConfig\"\n    {{\n        \"language\" \"{0}\"\n    }}\n    \"MountedConfig\"\n    {{\n        \"language\" \"{0}\"\n    }}\n}}\n",record.language));
     Some(data.into_bytes())
 }
 fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &InstallRecord) -> bool {
@@ -240,6 +249,8 @@ fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &Instal
     kv["appid"].as_u32() == Some(app)
         && kv["buildid"].as_u64() == Some(record.build)
         && kv["installdir"].as_str() == Some(record.dir.as_str())
+        && kv["UserConfig"]["language"].as_str() == Some(record.language.as_str())
+        && kv["InstalledDepots"].children().len() == record.depots.len()
         && record.depots.iter().all(|&(id, gid, _)| {
             kv["InstalledDepots"][id.to_string().as_str()]["manifest"].as_u64() == Some(gid)
         })
@@ -391,6 +402,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = crate::overlay::Overlay::open(dir.path())?;
         let mut record = InstallRecord {
+            language: "english".into(),
             build: 99,
             dir: "Sample".into(),
             depots: vec![(5, 7, 123)],
@@ -431,6 +443,7 @@ mod tests {
     fn local_depot_evidence_requires_same_build_and_exact_manifests() {
         let kv=KeyValue::parse_text(r#""AppState" { "appid" "7" "StateFlags" "4" "buildid" "8" "installdir" "Test" "InstalledDepots" { "9" { "manifest" "10" } } }"#).unwrap();
         let mut r = InstallRecord {
+            language: "english".into(),
             build: 8,
             dir: "Test".into(),
             depots: vec![(9, 10, 1), (11, 12, 1)],
@@ -444,6 +457,7 @@ mod tests {
     #[test]
     fn complete_depot_set_only() {
         let record = InstallRecord {
+            language: "portuguese".into(),
             build: 99,
             dir: "Sample Game".into(),
             depots: vec![(5, u64::MAX, 123), (8, 17, 456)],
@@ -463,6 +477,7 @@ mod tests {
             kv["InstalledDepots"]["5"]["manifest"].as_u64(),
             Some(u64::MAX)
         );
+        assert_eq!(kv["UserConfig"]["language"].as_str(), Some("portuguese"));
         assert_eq!(kv["installdir"].as_str(), Some("Sample Game"));
         assert_eq!(kv["buildid"].as_u64(), Some(99));
     }

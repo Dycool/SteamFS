@@ -58,10 +58,17 @@ impl Library {
         let mut games: Vec<_> = games.into_iter().map(Game::new).collect();
         if let Some(fs) = volume.upgrade() {
             for game in &mut games {
-                game.registration = fs.registration(&game.directory);
+                game.registration = if fs.folder_visible(&game.directory) {
+                    fs.registration(&game.directory)
+                } else {
+                    "No accessible files"
+                };
                 game.search
                     .push_str(&format!(" {}", game.registration.to_lowercase()));
                 if let Some(p) = fs.game_path(&game.directory) {
+                    if p.contains(r"\steamapps\music\") {
+                        game.search.push_str(" soundtrack music");
+                    }
                     game.prefix = p.into();
                 }
             }
@@ -292,7 +299,7 @@ impl Library {
             .filter(|(_, g)| g.search.contains(&query))
             .collect();
         ui.label(hint(format!(
-            "{} games     ·     {} Steam manifests",
+            "{} items     ·     {} Steam manifests",
             matches.len(),
             matches
                 .iter()
@@ -317,6 +324,14 @@ impl Library {
                 for n in range {
                     let (idx, g) = matches[n];
                     ui.horizontal(|ui| {
+                        if g.registration == "No accessible files" {
+                            ui.add_sized(
+                                [ui.available_width() - 159., 36.],
+                                Label::new(hint(&g.name)).truncate(),
+                            );
+                            ui.label(hint(g.registration));
+                            return;
+                        }
                         let response = ui
                             .add_sized(
                                 [ui.available_width() - 159., 36.],

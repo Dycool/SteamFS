@@ -104,11 +104,27 @@ impl SessionEnd {
 pub type Status = tokio::sync::watch::Receiver<Option<SessionEnd>>;
 
 // A logoff often arrives just before a socket disconnect. Preserve the first reason.
+type Packages = Arc<parking_lot::RwLock<Vec<PicsRequest>>>;
 async fn monitor(
+    packages: Packages,
     mut events: steamwire::Events,
     signal: tokio::sync::watch::Sender<Option<SessionEnd>>,
 ) {
     while let Some(event) = events.recv().await {
+        if let steamwire::Event::Message(p) = &event
+            && p.emsg == EMsg::ClientLicenseList
+            && let Ok(list) = p.decode::<steamwire::protos::steam::CMsgClientLicenseList>()
+        {
+            *packages.write() = list
+                .licenses
+                .iter()
+                .filter(|l| l.package_id() != 0)
+                .map(|l| PicsRequest {
+                    id: l.package_id(),
+                    access_token: l.access_token(),
+                })
+                .collect();
+        }
         if let Some(reason) = SessionEnd::from_event(event) {
             signal.send_replace(Some(reason));
             return;
@@ -140,11 +156,15 @@ struct Job {
     size: u64,
 }
 pub struct InstallRecord {
+    pub language: String,
     pub build: u64,
     pub dir: String,
     pub depots: Vec<(u32, u64, u64)>,
 }
+#[derive(Clone)]
 struct Plan {
+    language: String,
+    music: bool,
     build: u64,
     install: String,
     jobs: Vec<Job>,
@@ -195,6 +215,10 @@ impl Plan {
             .unwrap_or_default()
             .to_owned();
         Self {
+            language: "english".to_owned(),
+            music: appinfo["common"]["type"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("music")),
             build: depots["branches"]["public"]["buildid"]
                 .as_u64()
                 .unwrap_or_default(),
@@ -243,6 +267,7 @@ impl Access {
     }
 }
 pub struct Session {
+    packages: Packages,
     plans: parking_lot::RwLock<std::collections::HashMap<u32, Arc<Plan>>>,
     servers: tokio::sync::OnceCell<Vec<Server>>,
     cdn: CdnClient,
@@ -275,7 +300,8 @@ impl Session {
         let remember = method == SignIn::Remember;
         let (client, callbacks) = SteamClient::connect(Config::default()).await?;
         let (signal, status) = tokio::sync::watch::channel(None);
-        tokio::spawn(monitor(callbacks, signal));
+        let packages = Packages::default();
+        tokio::spawn(monitor(packages.clone(), callbacks, signal));
         let (username, token) = if let Some(auth) = remembered {
             auth
         } else {
@@ -344,6 +370,7 @@ impl Session {
             .build()?;
         let cdn = CdnClient::with_http_client(http);
         Ok(Self {
+            packages,
             plans: Default::default(),
             servers: Default::default(),
             cdn,
@@ -369,17 +396,119 @@ impl Session {
                 },
             )
             .await?;
-        Ok(response
+        let mut games: Vec<_> = response
             .games
             .into_iter()
             .filter(|g| g.appid() > 0)
             .map(|g| (g.appid() as u32, g.name().to_owned()))
-            .collect())
+            .collect();
+        // OwnedGames excludes some software and music. Resolve additional
+        // standalone titles from this session's package grants, never DLC.
+        let packages = self.packages.read().clone();
+        let extra = async {
+            let known: std::collections::HashSet<_> = games.iter().map(|g| g.0).collect();
+            let mut ids = std::collections::BTreeSet::new();
+            let batches = stream::iter(packages.chunks(100))
+                .map(|batch| self.client.pics_get_product_info(&[], batch))
+                .buffered(4);
+            tokio::pin!(batches);
+            while let Some(result) = batches.next().await {
+                if let Ok(info) = result {
+                    for package in info.packages.values() {
+                        ids.extend(
+                            package.key_values["appids"]
+                                .children()
+                                .iter()
+                                .filter_map(|v| v.as_u32())
+                                .filter(|id| *id > 0 && !known.contains(id)),
+                        );
+                    }
+                }
+            }
+            let ids: Vec<_> = ids.into_iter().collect();
+            let batches = stream::iter(ids.chunks(64))
+                .map(|batch| self.products(batch))
+                .buffered(4);
+            tokio::pin!(batches);
+            while let Some(result) = batches.next().await {
+                if let Ok(info) = result {
+                    for (id, app) in info.apps {
+                        let common = &app.key_values["common"];
+                        let kind = common["type"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !matches!(
+                            kind.as_str(),
+                            "music" | "application" | "game" | "demo" | "video" | "tool"
+                        ) {
+                            continue;
+                        }
+                        let Some(name) = common["name"].as_str().filter(|v| !v.is_empty()) else {
+                            continue;
+                        };
+                        let plan = Plan::parse(&app.key_values);
+                        if !plan.jobs.iter().any(|j| j.base)
+                            || (kind == "tool" && plan.executables.is_empty())
+                        {
+                            continue;
+                        }
+                        self.plans.write().insert(id, Arc::new(plan));
+                        games.push((id, name.to_owned()));
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(12), extra).await;
+        Ok(games)
+    }
+    // Steam's installed set can include localized depots or owned DLC. Select
+    // only public manifests on this build. Normal CDN authorization still applies.
+    pub fn select_installed(&self, app: u32, kv: &KeyValue) -> bool {
+        let mut plans = self.plans.write();
+        let Some(plan) = plans.get_mut(&app) else {
+            return false;
+        };
+        if plan.build == 0
+            || kv["appid"].as_u32() != Some(app)
+            || kv["StateFlags"].as_u32() != Some(4)
+            || kv["buildid"].as_u64() != Some(plan.build)
+            || kv["installdir"].as_str() != Some(plan.install.as_str())
+        {
+            return false;
+        }
+        let depots = &kv["InstalledDepots"];
+        let selected =
+            |j: &Job| depots[j.id.to_string().as_str()]["manifest"].as_u64() == Some(j.gid);
+        if depots.children().is_empty()
+            || plan.jobs.iter().filter(|j| selected(j)).count() != depots.children().len()
+        {
+            return false;
+        }
+        let plan = Arc::make_mut(plan);
+        if let Some(lang) = kv["UserConfig"]["language"].as_str().filter(|l| {
+            !l.is_empty()
+                && l.len() < 64
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) {
+            plan.language = lang.to_owned();
+        }
+        for job in &mut plan.jobs {
+            job.base = selected(job);
+        }
+        true
+    }
+    pub fn music(&self, app: u32) -> bool {
+        self.plans.read().get(&app).is_some_and(|p| p.music)
     }
 
     // Batch the two Steam product-info round trips across many titles. Retain
     // only the public manifest identities, logical sizes and Windows launch paths.
-    pub async fn prime(&self, apps: &[u32]) -> Result<()> {
+    async fn products(
+        &self,
+        apps: &[u32],
+    ) -> Result<steamwire::handlers::apps::PicsProductInfoResult> {
         let tokens = self.client.pics_get_access_tokens(apps, &[]).await?;
         let requests: Vec<_> = apps
             .iter()
@@ -392,7 +521,18 @@ impl Session {
                     .map_or(0, |t| t.access_token()),
             })
             .collect();
-        let info = self.client.pics_get_product_info(&requests, &[]).await?;
+        Ok(self.client.pics_get_product_info(&requests, &[]).await?)
+    }
+    pub async fn prime(&self, apps: &[u32]) -> Result<()> {
+        let ids: Vec<_> = apps
+            .iter()
+            .copied()
+            .filter(|id| !self.plans.read().contains_key(id))
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let info = self.products(&ids).await?;
         for (id, app) in info.apps {
             let plan = Arc::new(Plan::parse(&app.key_values));
             self.plans.write().entry(id).or_insert(plan);
@@ -408,10 +548,11 @@ impl Session {
             .filter(|j| j.base)
             .map(|j| (j.id, j.gid, j.size))
             .collect();
-        if p.build == 0 || depots.is_empty() || p.executables.is_empty() {
+        if p.build == 0 || depots.is_empty() || (!p.music && p.executables.is_empty()) {
             return None;
         }
         Some(InstallRecord {
+            language: p.language.clone(),
             build: p.build,
             dir: p.install.clone(),
             depots,
