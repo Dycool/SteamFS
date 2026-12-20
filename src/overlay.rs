@@ -63,9 +63,9 @@ impl Row {
                 self.app,
                 self.path,
                 self.attrs,
-                self.created,
-                self.accessed,
-                self.changed
+                i64::try_from(self.created)?,
+                i64::try_from(self.accessed)?,
+                i64::try_from(self.changed)?
             ],
         )?;
         Ok(())
