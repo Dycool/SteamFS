@@ -165,6 +165,10 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     } else {
         number("STEAMFS_RAM_MIB", max.min(8192), 32, max)?
     };
+    let bypass = match &control {
+        Some(c) => c.bypass,
+        None => number("STEAMFS_BYPASS_LARGE", 0, 0, 1)? == 1,
+    };
     let transfers = number("STEAMFS_TRANSFERS", 16, 2, 16)?;
     let check = args[0].starts_with("check");
     let preview = args[0] == "preview";
@@ -216,7 +220,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     };
     let reader = {
         let _guard = rt.enter();
-        Reader::new(mode, cap, transfers)
+        Reader::new(mode, cap, transfers, bypass)
     };
     let status = session.status.clone();
     let catalog = events.map(|_| games.clone());

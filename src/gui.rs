@@ -33,6 +33,7 @@ pub struct Control {
     pub events: Reporter,
     pub stop: Arc<AtomicBool>,
     pub cap: usize,
+    pub bypass: bool,
     pub connection: Option<crate::Connection>,
 }
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
@@ -115,6 +116,7 @@ struct Desktop {
     drive: char,
     cap: usize,
     max_cap: usize,
+    bypass: bool,
     stats: Stats,
     uptime: Duration,
     speed: VecDeque<f32>,
@@ -201,6 +203,7 @@ impl Desktop {
             drive: 'S',
             cap: max_cap.min(8192),
             max_cap,
+            bypass: false,
             stats: Stats::default(),
             uptime: Duration::ZERO,
             speed: VecDeque::new(),
@@ -235,6 +238,7 @@ impl Desktop {
             events: events.clone(),
             stop: self.stop.clone(),
             cap: self.cap,
+            bypass: self.bypass,
             connection: self.connection.take(),
         };
         let args = if sign_in {
@@ -399,6 +403,8 @@ impl Desktop {
                         ui.selectable_value(&mut self.cap, size, memory(size));
                     }
                 });
+            ui.checkbox(&mut self.bypass, "Bypass cache for files ≥64 MiB")
+                .on_hover_text("Stream on demand. Repeated reads may download again.");
         });
         if let Some((bytes, ready, total)) = self.library.usage() {
             ui.label(hint("Library size"));
@@ -579,7 +585,9 @@ impl Desktop {
 }
 fn ram_choices(max: usize) -> Vec<usize> {
     let mut choices = Vec::new();
-    for size in [32, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+    for size in [
+        32, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+    ] {
         if size < max {
             choices.push(size);
         }

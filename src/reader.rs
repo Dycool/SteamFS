@@ -15,6 +15,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use zeroize::Zeroizing;
 
 pub const MIB: usize = 1 << 20;
+const LARGE_FILE: u64 = 64 * MIB as u64;
 const SMALL_FILE: u64 = 256 * 1024;
 
 fn half_mib(total: u64) -> usize {
@@ -81,6 +82,7 @@ impl Entry {
 #[derive(Default)]
 struct Cache {
     items: HashMap<Vec<u8>, Entry>,
+    flights: HashMap<[u8; 20], (Arc<Slot>, usize)>,
     // Untouched predictions, ordinary demand, then recent small-file demand.
     // The global clock makes every key unique, including simultaneous reads.
     order: BTreeMap<(bool, bool, u64), [u8; 20]>,
@@ -99,6 +101,49 @@ struct Cache {
     network: u64,
     decode: u64,
     samples: u64,
+}
+// Only concurrent callers share these slots. No completed entry enters the LRU.
+struct Flight<'a> {
+    cache: &'a Mutex<Cache>,
+    id: [u8; 20],
+    slot: Option<Arc<Slot>>,
+}
+impl<'a> Flight<'a> {
+    fn join(cache: &'a Mutex<Cache>, chunk: &ChunkData, admit: bool) -> Option<Self> {
+        let id: [u8; 20] = chunk.chunk_id.as_slice().try_into().ok()?;
+        let cost = chunk.uncompressed_length as usize + 2 * chunk.compressed_length as usize;
+        let mut c = cache.lock();
+        let slot = if let Some(existing) = c.flights.get(&id) {
+            existing.0.clone()
+        } else {
+            if !admit || !c.make_space(cost, false) {
+                return None;
+            }
+            c.bytes += cost;
+            c.active += 1;
+            c.misses += 1;
+            let slot = Arc::new(Slot::new());
+            c.flights.insert(id, (slot.clone(), cost));
+            slot
+        };
+        Some(Self {
+            cache,
+            id,
+            slot: Some(slot),
+        })
+    }
+}
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock();
+        // Release under the same lock as join, even on cancellation or error.
+        drop(self.slot.take());
+        if Arc::strong_count(&cache.flights[&self.id].0) == 1 {
+            let (_, cost) = cache.flights.remove(&self.id).unwrap();
+            cache.bytes -= cost;
+            cache.active -= 1;
+        }
+    }
 }
 impl Cache {
     // Demotion preserves the original access age. Protection never pins data.
@@ -221,14 +266,16 @@ pub struct Reader {
     limit: Arc<Semaphore>,
     mode: Mode,
     maximum: usize,
+    bypass: bool,
 }
 impl Reader {
-    pub fn new(mode: Mode, cap: usize, parallel: usize) -> Arc<Self> {
+    pub fn new(mode: Mode, cap: usize, parallel: usize, bypass: bool) -> Arc<Self> {
         let reader = Arc::new(Self {
             cache: Mutex::default(),
             limit: Arc::new(Semaphore::new(parallel)),
             mode,
             maximum: cap * MIB,
+            bypass,
         });
         let mut sys = sysinfo::System::new();
         reader.adjust(&mut sys);
@@ -297,11 +344,14 @@ impl Reader {
             .get_or_init(|| async {
                 let data = file.depot.fetch(c).await;
                 let mut cache = self.cache.lock();
-                cache.active -= 1;
-                if let Some(e) = cache.items.get_mut(&c.chunk_id) {
-                    let scratch = e.cost - c.uncompressed_length as usize;
-                    e.cost -= scratch;
-                    cache.bytes -= scratch;
+                let stream = self.bypass && file.file.total_size >= LARGE_FILE;
+                if !stream {
+                    cache.active -= 1;
+                    if let Some(e) = cache.items.get_mut(&c.chunk_id) {
+                        let scratch = e.cost - c.uncompressed_length as usize;
+                        e.cost -= scratch;
+                        cache.bytes -= scratch;
+                    }
                 }
                 match data {
                     Ok((bytes, network, decode)) => {
@@ -313,7 +363,9 @@ impl Reader {
                     }
                     Err(e) => {
                         cache.errors += 1;
-                        if let Some(entry) = cache.items.remove(&c.chunk_id) {
+                        if !stream
+                            && let Some(entry) = cache.items.remove(&c.chunk_id)
+                        {
                             cache.order.remove(&entry.rank());
                             if entry.protected {
                                 cache.protected_bytes -= entry.decoded;
@@ -328,7 +380,40 @@ impl Reader {
         result.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
+    async fn stream_part(
+        &self,
+        file: &Asset,
+        c: &ChunkData,
+        start: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let _permit;
+        let flight = if let Some(f) = Flight::join(&self.cache, c, false) {
+            f
+        } else {
+            _permit = self.limit.acquire().await?;
+            loop {
+                if let Some(f) = Flight::join(&self.cache, c, true) {
+                    break f;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let slot = flight.slot.as_ref().unwrap();
+        self.fill(file, c, slot).await.map_err(anyhow::Error::msg)?;
+        let bytes = slot
+            .get()
+            .and_then(|v| v.as_ref().ok())
+            .context("Missing streamed chunk")?;
+        let data = bytes.get(start..start + out.len()).context("Short chunk")?;
+        out.copy_from_slice(data);
+        Ok(())
+    }
+
     async fn part(&self, file: &Asset, c: &ChunkData, start: usize, out: &mut [u8]) -> Result<()> {
+        if self.bypass && file.file.total_size >= LARGE_FILE {
+            return self.stream_part(file, c, start, out).await;
+        }
         // A hit or an already admitted transfer never waits behind new work.
         let existing = {
             let mut cache = self.cache.lock();
@@ -451,6 +536,9 @@ impl Reader {
         }
         let fetch = stream::iter(parts).buffer_unordered(16).collect::<Vec<_>>();
         let predict = async {
+            if self.bypass && file.file.total_size >= LARGE_FILE {
+                return;
+            }
             match prediction {
                 Ahead::Next(count) => {
                     for i in 1..=count {
@@ -495,6 +583,24 @@ mod tests {
             uncompressed_length: 1,
             ..Default::default()
         }
+    }
+    #[test]
+    fn bypass_releases_on_last_reader() {
+        let cache = Mutex::new(Cache {
+            budget: 1,
+            ..Default::default()
+        });
+        let a = Flight::join(&cache, &chunk(1), true).unwrap();
+        let b = Flight::join(&cache, &chunk(1), false).unwrap();
+        assert_eq!(cache.lock().misses, 1);
+        assert!(Flight::join(&cache, &chunk(2), true).is_none());
+        drop(a);
+        assert_eq!(cache.lock().bytes, 1);
+        drop(b);
+        assert!(Flight::join(&cache, &chunk(1), false).is_none());
+        let c = cache.lock();
+        assert_eq!((c.bytes, c.active), (0, 0));
+        assert!(c.items.is_empty() && c.order.is_empty() && c.flights.is_empty());
     }
     #[test]
     fn ram_ceiling_rounds_down() {

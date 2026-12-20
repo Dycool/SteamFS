@@ -115,3 +115,5 @@ Run `SteamFS.exe preview 730 T:` with an unused letter. It reads the install dir
 This layout experiment does not create app manifests, edit libraryfolders.vdf or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. Keep the writable game mount out of Steam Storage.
 
 For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\Title [AppID]\Files"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.
+
+The optional **Bypass cache for files ≥64 MiB** checkbox (CLI environment variable `STEAMFS_BYPASS_LARGE=1`) disables retention and read-ahead for large files. See [policy and tradeoffs](docs/SMALL_FILE_CACHE.md#optional-large-file-bypass).

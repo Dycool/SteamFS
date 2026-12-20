@@ -1191,7 +1191,7 @@ mod tests {
         let session = Arc::new(rt.block_on(Session::connect(crate::steam::SignIn::Saved, None))?);
         let reader = {
             let _enter = rt.enter();
-            Reader::new(crate::predict::Mode::NextChunk, 32, 8)
+            Reader::new(crate::predict::Mode::NextChunk, 32, 8, false)
         };
         let title = "Counter-Strike 2";
         let dir = folder(730, title);
