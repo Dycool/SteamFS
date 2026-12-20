@@ -18,7 +18,7 @@ pub(super) struct Entry {
     pub id: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct List(pub BTreeMap<String, Entry>);
 impl List {
     pub fn add(&mut self, path: &str, dir: bool, size: u64) -> Result<()> {
@@ -131,7 +131,7 @@ pub(super) struct Index {
     pub bytes: u64,
     packed: Vec<u8>,
     start: u64,
-    version: Vec<(u32, u64)>,
+    pub(super) version: Vec<(u32, u64)>,
 }
 impl Index {
     fn build(packed: Vec<u8>, version: Vec<(u32, u64)>) -> Result<Self> {
@@ -143,6 +143,25 @@ impl Index {
             start,
             version,
         })
+    }
+    // A depot ID of zero is reserved. The marker makes a partial listing
+    // ineligible for ACF generation even when all public versions match.
+    pub fn partial_version(mut public: Vec<(u32, u64)>) -> Vec<(u32, u64)> {
+        public.push((0, 0));
+        public
+    }
+    pub fn listing(path: &Path, public: &[(u32, u64)]) -> Result<Self> {
+        if let Ok(complete) = Self::read(path, public) {
+            return Ok(complete);
+        }
+        ensure!(
+            path.metadata()?.modified()?.elapsed()?.as_secs() < 86400,
+            "Refresh partial listing"
+        );
+        Self::read(path, &Self::partial_version(public.to_vec()))
+    }
+    pub fn memory(list: List, version: Vec<(u32, u64)>) -> Result<Self> {
+        Self::build(list.encode(&version)?, version)
     }
     pub fn read(path: &Path, version: &[(u32, u64)]) -> Result<Self> {
         let bytes = std::fs::read(path)?;
@@ -183,6 +202,21 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_listing_cannot_claim_a_complete_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("partial.idx");
+        let v = vec![(3, 4), (5, 6)];
+        let mut list = List::default();
+        list.add(r"bin\game.exe", false, 123)?;
+        Index::new(&path, Index::partial_version(v.clone()), list)?;
+        let cached = Index::listing(&path, &v)?;
+        assert_ne!(cached.version, v);
+        assert_eq!(cached.bytes, 123);
+        assert!(Index::listing(&path, &[(3, 4), (5, 7)]).is_err());
+        assert!(Index::read(&path, &v).is_err());
+        Ok(())
+    }
     #[test]
     fn compact_index_roundtrip_and_invalidation() -> Result<()> {
         let dir = tempfile::tempdir()?;

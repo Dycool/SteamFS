@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 use windows::Win32::Foundation::*;
 use winfsp::{FspError, Result, U16CStr, filesystem::*};
 
+mod acf;
 mod index;
 mod launch;
 use index::{Index, List};
@@ -190,6 +191,7 @@ impl LoadState {
     }
 }
 struct Root {
+    title: String,
     app: u32,
     prefix: String,
     loaded: parking_lot::Mutex<LoadState>,
@@ -211,6 +213,8 @@ pub struct Volume {
     overlay: Option<Overlay>,
     tree: RwLock<Tree>,
     roots: HashMap<String, Root>,
+    saved_records: HashMap<String, Row>,
+    excluded: Option<std::collections::HashSet<u32>>,
     common: HashMap<String, Vec<String>>,
     preloads: parking_lot::Mutex<HashMap<u32, Preload>>,
     sizes: parking_lot::Mutex<HashMap<u32, (u64, bool)>>,
@@ -249,6 +253,7 @@ impl Volume {
             roots.insert(
                 key(&dir),
                 Root {
+                    title,
                     app,
                     prefix,
                     loaded: Default::default(),
@@ -264,6 +269,8 @@ impl Volume {
             overlay,
             tree: RwLock::new(tree),
             roots,
+            saved_records: Default::default(),
+            excluded: None,
             common: Default::default(),
             preloads: Default::default(),
             sizes: Default::default(),
@@ -325,8 +332,7 @@ impl Volume {
                         }
                     })
                     .await;
-                // Limit concurrent manifest decoding. WinFsp requests can jump
-                // straight to any other game without waiting behind this queue.
+                // Bound concurrent manifest decoding before exposing the volume.
                 stream::iter(dirs)
                     .for_each_concurrent(4, |dir| {
                         let fs = fs.clone();
@@ -355,7 +361,7 @@ impl Volume {
         })
     }
     fn index(&self, root: &Root) -> anyhow::Result<Option<Arc<Index>>> {
-        if !self.browsing.load(Ordering::Relaxed) || self.shared(root).is_some() {
+        if !self.browsing.load(Ordering::Relaxed) {
             self.ensure_loaded(root)?;
             return Ok(None);
         }
@@ -371,20 +377,14 @@ impl Volume {
         {
             anyhow::bail!("{message}");
         }
-        // Modified games require base hashes and the actual overlay merge.
-        if self
-            .overlay
-            .as_ref()
-            .is_some_and(|db| db.has_changes(root.app))
-        {
-            state.get(|| self.load(root.app, &root.prefix, None))?;
-            return Ok(None);
-        }
-        let result = self.build_index(root.app);
+        let result = self.listing(root);
         match result {
             Ok(index) => {
                 let index = Arc::new(index);
-                self.sizes.lock().insert(root.app, (index.bytes, true));
+                if self.shared(root).is_none() {
+                    self.sizes.lock().insert(root.app, (index.bytes, true));
+                }
+                self.publish_record(root, &index.version, index.bytes);
                 state.index = Some(index.clone());
                 state.failure = None;
                 Ok(Some(index))
@@ -395,18 +395,57 @@ impl Volume {
             }
         }
     }
+    fn listing(&self, root: &Root) -> anyhow::Result<Index> {
+        let Some(group) = self.shared(root) else {
+            return self.with_changes(root.app);
+        };
+        let mut merged = List::default();
+        let mut sizes = Vec::new();
+        for dir in group {
+            let app = self.roots[dir].app;
+            let index = self.with_changes(app)?;
+            let mut size = 0u64;
+            for (path, entry) in &index.full()?.0 {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    merged.0.entry(path.clone())
+                {
+                    size = size.saturating_add(entry.size);
+                    slot.insert(entry.clone());
+                }
+            }
+            sizes.push((app, size));
+        }
+        let index = Index::memory(merged, Vec::new())?;
+        let mut usage = self.sizes.lock();
+        for (app, size) in sizes {
+            usage.insert(app, (size, true));
+        }
+        Ok(index)
+    }
+    fn with_changes(&self, app: u32) -> anyhow::Result<Index> {
+        let index = self.build_index(app)?;
+        let Some(db) = self.overlay.as_ref().filter(|db| db.has_changes(app)) else {
+            return Ok(index);
+        };
+        let mut list = Arc::unwrap_or_clone(index.full()?);
+        for row in db.rows(app)? {
+            if row.kind < 0 {
+                list.0.remove(&key(&row.path));
+            } else {
+                list.add(&row.path, row.kind == 1, row.size)?;
+            }
+        }
+        Index::memory(list, index.version)
+    }
     fn build_index(&self, app: u32) -> anyhow::Result<Index> {
         let path = crate::steam::home()?
             .join("metadata")
             .join(&self.session.profile)
             .join(format!("{app}.idx"));
         let work = async {
-            // The account's owned-games list and the ordered public manifest set
-            // are fresh this mount. Reuse complete listings without issuing a
-            // key request per depot. Incomplete sets still need reauthorization.
-            // Data handles always take the full Session::load path.
+            // Browsing never grants data access. Opening content still calls Session::load.
             if let Some(version) = self.session.version(app)
-                && let Ok(index) = Index::read(&path, &version)
+                && let Ok(index) = Index::listing(&path, &version)
             {
                 return Ok(index);
             }
@@ -422,8 +461,18 @@ impl Volume {
                 }
                 result => result?,
             };
-            let version = access.version();
-            if let Ok(index) = Index::read(&path, &version) {
+            let actual = access.version();
+            let public = self.session.version(app).context("No depot list")?;
+            let version = if actual == public {
+                public
+            } else {
+                Index::partial_version(public)
+            };
+            if let Ok(mut index) = Index::read(&path, &actual) {
+                if actual != version {
+                    let list = Arc::unwrap_or_clone(index.full()?);
+                    index = Index::new(&path, version, list)?;
+                }
                 return Ok(index);
             }
             let list = List::from_content(access.download().await?)?;
@@ -474,8 +523,9 @@ impl Volume {
     pub fn game_path(&self, dir: &str) -> Option<&str> {
         self.roots.get(&key(dir)).map(|r| r.prefix.as_str())
     }
-    pub fn steam_library(&mut self) -> anyhow::Result<()> {
+    pub fn steam_library(&mut self, drive: &str) -> anyhow::Result<()> {
         let db = self.overlay.as_ref().context("Missing library storage")?;
+        self.excluded = acf::exclusions(drive).ok();
         // Independent, immovable roots prevent cross-directory renames into
         // game content and keep the Steam client metadata separate from saves.
         let mut map = Tree::new();
@@ -490,6 +540,13 @@ impl Volume {
                 "Invalid library metadata"
             );
             let path = row.path.clone();
+            if parent(&path).eq_ignore_ascii_case(r"SteamLibrary\steamapps")
+                && name(&path).to_ascii_lowercase().starts_with("appmanifest_")
+                && path.to_ascii_lowercase().ends_with(".acf")
+            {
+                self.saved_records.insert(key(&path), row);
+                continue;
+            }
             let node = item(&path, row);
             node.write().modified = true;
             map.insert(key(&path), node);
@@ -788,6 +845,16 @@ impl Volume {
             .get(&key(name(&root.prefix)))
             .filter(|group| group.len() > 1)
     }
+    fn load_game(&self, root: &Root) -> anyhow::Result<Details> {
+        let details = self.load(root.app, &root.prefix, None)?;
+        if details.restricted == 0
+            && !details.executables.is_empty()
+            && let Some(version) = self.session.version(root.app)
+        {
+            self.publish_record(root, &version, details.size);
+        }
+        Ok(details)
+    }
     fn ensure_loaded(&self, root: &Root) -> anyhow::Result<Arc<Details>> {
         if let Some(group) = self.shared(root) {
             let mut requested = None;
@@ -803,9 +870,7 @@ impl Volume {
             }
             return requested.context("Missing shared game")?;
         }
-        root.loaded
-            .lock()
-            .get(|| self.load(root.app, &root.prefix, None))
+        root.loaded.lock().get(|| self.load_game(root))
     }
     pub fn inspect(&self, dir: &str) -> anyhow::Result<Arc<Details>> {
         let root = self

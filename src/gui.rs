@@ -25,6 +25,7 @@ pub enum Event {
     Authenticated(Box<crate::Connection>),
     Renew,
     SessionEnded(steam::SessionEnd),
+    Preparing(usize, usize),
     Mounted(Vec<(u32, String)>, std::sync::Weak<crate::volume::Volume>),
     Sample(Stats, Duration),
     Done(Result<()>),
@@ -123,6 +124,7 @@ struct Desktop {
     driver: bool,
     about: bool,
     games: usize,
+    preparing: String,
     library: Library,
     error: String,
     confirm: bool,
@@ -210,6 +212,7 @@ impl Desktop {
             driver: crate::driver::installed().is_some(),
             about: false,
             games: 0,
+            preparing: String::new(),
             library: Library::default(),
             error: String::new(),
             confirm: false,
@@ -249,6 +252,7 @@ impl Desktop {
         self.stats = Stats::default();
         self.speed.clear();
         self.uptime = Duration::ZERO;
+        self.preparing.clear();
         self.games = 0;
         std::thread::spawn(move || {
             let result = crate::run(args, Some(control));
@@ -283,6 +287,9 @@ impl Desktop {
                     self.qr = None;
                     self.saved = true;
                     self.renew = false;
+                }
+                Ok(Event::Preparing(done, total)) => {
+                    self.preparing = format!("Preparing {done}/{total}")
                 }
                 Ok(Event::Mounted(games, view)) => {
                     self.games = games.len();
@@ -780,6 +787,9 @@ impl Desktop {
                             let status = match self.phase {
                                 Phase::Idle => "Not mounted",
                                 Phase::Signing => "Signing in…",
+                                Phase::Mounting if !self.preparing.is_empty() => {
+                                    self.preparing.as_str()
+                                }
                                 Phase::Mounting => "Connecting…",
                                 Phase::Mounted => "Mounted",
                                 Phase::Stopping => "Stopping…",

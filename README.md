@@ -43,10 +43,10 @@ A saved login belongs to the Windows user and persists independently of the Stea
 
 ## Browsing and drive size
 
-SteamFS asks Steam for game information in batches and prepares directory listings in the background. Opening a folder jumps ahead of the remaining queue. A first visit can still wait for Steam. The dashboard shows indexing progress. Some titles have no accessible Windows depots and their folders can be empty.
+SteamFS requests game information in batches and prepares directory listings before Windows sees the drive. The first mount can take longer while SteamFS builds the index. The dashboard shows indexing progress. Some titles have no accessible Windows depots and their folders can be empty.
 
 - Windows **used space** represents the logical size of the mounted games. It starts with estimates from Steam and updates as SteamFS verifies each game's accessible manifests, removes overlapping paths and applies local changes. **Free space** reflects the local disk available for writes. Windows shows their sum as capacity.
-- A compressed per-account directory index under `%LOCALAPPDATA%\SteamFS\metadata` stores file names, sizes, directory flags and manifest IDs. It contains no file contents, chunk tables, keys or tokens. SteamFS checks ownership and manifest versions on each mount, rechecks partial listings, and requests fresh authorization before accessing file data. An updated game replaces its old index. You can delete the metadata folder while unmounted to rebuild it.
+- A compressed per-account directory index under `%LOCALAPPDATA%\SteamFS\metadata` stores file names, sizes, directory flags and manifest IDs. It contains no file contents, chunk tables, keys or tokens. SteamFS checks ownership and manifest versions on each mount, reuses partial listings for up to 24 hours if public versions match, and requests fresh authorization before accessing file data. An updated game replaces its old index. You can delete the metadata folder while unmounted to rebuild it.
 - Opening a file for data or launching a game still requires the live manifest. Reads, predictions and launch preloading can download chunks. Explorer previews and antivirus software can trigger reads.
 
 ## How storage works
@@ -112,8 +112,11 @@ The dashboard delegates CS2 to Steam, which chooses its registered copy or offer
 
 Run `SteamFS.exe preview 730 T:` with an unused letter. It reads the install directory from Steam product info and mounts the selected base depots under `T:\SteamLibrary\steamapps\common\<installdir>`. It opens no save database, exposes no local changes, and rejects writes including update staging. Stop with `SteamFS.exe unmount T:`.
 
-This layout experiment does not create app manifests, edit libraryfolders.vdf or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. The dashboard and `library S:` use the same paths with writable game overlays. The experimental `steam-library 730 T:` command mounts a single game with its own separate overlay.
+The read-only preview does not create app manifests or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. The dashboard and `library S:` use the same paths with writable game overlays. The experimental `steam-library 730 T:` command mounts a single game with its own separate overlay.
 
-Selecting the drive in Steam Storage lets Steam create its own library metadata under `S:\SteamLibrary`. Steam can report zero installed apps because SteamFS does not generate installation manifests. Use the SteamFS dashboard to browse the catalog. Keep native installs, updates and workshop downloads on a normal Steam drive. The virtual library reports zero available install space. Local saves still use the overlay drive and some games may check free space before writing.
+Selecting the drive in Steam Storage lets Steam create its own library metadata under `S:\SteamLibrary`. After adding the drive in Steam Storage, remount the same letter. SteamFS checks Steam's library list, prepares game folders and generates eligible `steamapps/appmanifest_<id>.acf` records before exposing the drive. Wait for **Mounted** before starting Steam. If Steam was already running, exit and reopen it after mounting to rescan.
+
+SteamFS skips apps already registered elsewhere, shared install folders, incomplete Windows base depot sets, and entries without matching build, directory or launch information. The SteamFS catalog can therefore be larger than Steam's installed list. Steam's changes to matching installation records are stored in the account's writable overlay. Detection alone does not establish launch, update or anti-cheat compatibility.
+Use the SteamFS dashboard to browse the catalog. Keep native installs, updates and workshop downloads on a normal Steam drive. The virtual library reports zero available install space. Local saves still use the overlay drive and some games may check free space before writing.
 
 For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\SteamLibrary\steamapps\common\<installdir>"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.

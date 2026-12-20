@@ -161,6 +161,23 @@ impl Overlay {
     }
     // Only writes made by the caller go in the database. Truncation permanently
     // shortens the visible original prefix, including after a later extension.
+    // Atomically reset a generated installation record, including any old tail.
+    pub fn replace_record(&self, row: &Row, data: &[u8]) -> Result<()> {
+        ensure!(row.app == u32::MAX && row.size == data.len() as u64 && row.base == 0);
+        let mut db = self.db.lock();
+        let t = db.transaction()?;
+        t.execute(
+            "DELETE FROM writes WHERE app=? AND path=? COLLATE WINPATH",
+            params![row.app, row.path],
+        )?;
+        t.execute(
+            "INSERT INTO writes VALUES(?,?,0,?)",
+            params![row.app, row.path, data],
+        )?;
+        row.save(&t)?;
+        t.commit()?;
+        Ok(())
+    }
     pub fn update(&self, row: &Row, start: u64, data: Option<&[u8]>) -> Result<()> {
         ensure!(
             row.size <= i64::MAX as u64 && row.base <= row.size,

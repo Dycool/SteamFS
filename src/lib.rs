@@ -248,7 +248,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     }
     let mut volume = Volume::library(rt.handle().clone(), session, reader.clone(), games, overlay);
     if layout || app.is_none() {
-        volume.steam_library()?;
+        volume.steam_library(&drive)?;
     }
     let fs = Arc::new(volume);
     let view = Arc::downgrade(&fs);
@@ -291,9 +291,39 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         let signal = stop.clone();
         ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     }
+    // Steam enumerates appmanifest files as soon as the drive becomes visible.
+    if app.is_none() {
+        let mut index = fs.start_index(stop.clone());
+        rt.block_on(async {
+            loop {
+                let (_, done, total) = fs.usage();
+                if let Some(tx) = events {
+                    let _ = tx.send(gui::Event::Preparing(done, total));
+                }
+                tokio::select! {
+                    result=&mut index=>break result,
+                    _=cancelled(&stop)=>{
+                        fs.index_stop.send_replace(true);
+                        index.abort();
+                        break Ok(());
+                    },
+                    _=tokio::time::sleep(Duration::from_millis(250))=>{}
+                }
+            }
+        })?;
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Some(reason) = *status.borrow() {
+        if let Some(tx) = events {
+            let _ = tx.send(gui::Event::SessionEnded(reason));
+        }
+        bail!(reason.message());
+    }
     host.mount(drive.clone())?;
     host.start_with_threads(32)?;
-    let index = app.is_none().then(|| fs.start_index(stop.clone()));
+
     println!("Mounted {drive}. Close games and press Ctrl+C to stop.");
     let result = (|| -> Result<()> {
         fs::write(&flag, b"running")?;
@@ -352,9 +382,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     })();
     stop.store(true, Ordering::Relaxed);
     fs.index_stop.send_replace(true);
-    if let Some(index) = index {
-        index.abort();
-    }
+
     host.stop();
     host.unmount();
     drop(host);

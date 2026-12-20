@@ -139,7 +139,13 @@ struct Job {
     base: bool,
     size: u64,
 }
+pub struct InstallRecord {
+    pub build: u64,
+    pub dir: String,
+    pub depots: Vec<(u32, u64, u64)>,
+}
 struct Plan {
+    build: u64,
     install: String,
     jobs: Vec<Job>,
     executables: Vec<String>,
@@ -189,6 +195,9 @@ impl Plan {
             .unwrap_or_default()
             .to_owned();
         Self {
+            build: depots["branches"]["public"]["buildid"]
+                .as_u64()
+                .unwrap_or_default(),
             install,
             jobs,
             executables,
@@ -389,6 +398,24 @@ impl Session {
             self.plans.write().entry(id).or_insert(plan);
         }
         Ok(())
+    }
+    pub fn install_record(&self, app: u32) -> Option<InstallRecord> {
+        let plans = self.plans.read();
+        let p = plans.get(&app)?;
+        let depots: Vec<_> = p
+            .jobs
+            .iter()
+            .filter(|j| j.base)
+            .map(|j| (j.id, j.gid, j.size))
+            .collect();
+        if p.build == 0 || depots.is_empty() || p.executables.is_empty() {
+            return None;
+        }
+        Some(InstallRecord {
+            build: p.build,
+            dir: p.install.clone(),
+            depots,
+        })
     }
     pub fn install_dir(&self, app: u32) -> Option<String> {
         self.plans.read().get(&app).map(|p| p.install.clone())
