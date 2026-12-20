@@ -11,19 +11,21 @@ struct Game {
     name: String,
     id: u32,
     directory: String,
+    prefix: String,
     search: String,
 }
 impl Game {
     fn new((id, name): (u32, String)) -> Self {
         Self {
             directory: folder(id, &name),
+            prefix: format!(r"SteamLibrary\steamapps\common\{}", folder(id, &name)),
             search: format!("{} {id}", name.to_lowercase()),
             id,
             name,
         }
     }
     fn files(&self, drive: char) -> PathBuf {
-        PathBuf::from(format!(r"{drive}:\{}\Files", self.directory))
+        PathBuf::from(format!(r"{drive}:\{}", self.prefix))
     }
 }
 struct Running {
@@ -52,6 +54,13 @@ pub(super) struct Library {
 impl Library {
     pub fn new(drive: char, games: Vec<(u32, String)>, volume: Weak<Volume>) -> Self {
         let mut games: Vec<_> = games.into_iter().map(Game::new).collect();
+        if let Some(fs) = volume.upgrade() {
+            for game in &mut games {
+                if let Some(p) = fs.game_path(&game.directory) {
+                    game.prefix = p.into();
+                }
+            }
+        }
         games.sort_by(|a, b| a.search.cmp(&b.search));
         Self {
             drive,
@@ -204,7 +213,7 @@ impl Library {
                     );
                 }
                 if game.id == 730 {
-                    ui.label("Secure matchmaking requires a Steam-managed installation.");
+                    ui.label("VAC may reject direct launches from the virtual drive. Use Steam’s installed copy for secure matchmaking.");
                     if ui.button("Play CS2 via Steam").clicked()
                         && let Err(e) = Command::new("explorer.exe")
                             .arg("steam://rungameid/730")
@@ -214,7 +223,7 @@ impl Library {
                     }
                 } else if data.executables.is_empty() {
                     ui.label(
-                        "No unmodified Windows launch target was found. Check Files in Explorer.",
+                        "No unmodified Windows launch target was found. Check game folder in Explorer.",
                     );
                 } else {
                     ui.label(hint(
@@ -295,7 +304,7 @@ impl Library {
                                 Button::new(title(&g.name, 15.)).truncate(),
                             )
                             .on_hover_text(
-                                "Click for details or double-click to preload small files in RAM",
+                                "Click for details or double-click to preload launch data in RAM",
                             );
                         if response.double_clicked() {
                             selected = Some((idx, true));
@@ -304,7 +313,7 @@ impl Library {
                         }
                         if ui
                             .button("Folder")
-                            .on_hover_text("Open Files in Explorer")
+                            .on_hover_text("Open game folder in Explorer")
                             .clicked()
                             && let Err(e) = Command::new("explorer.exe")
                                 .arg(g.files(self.drive))
@@ -345,7 +354,7 @@ mod tests {
         );
         assert_eq!(
             lib.games[0].files('T'),
-            PathBuf::from(r"T:\a_b_ Test [9]\Files")
+            PathBuf::from(r"T:\SteamLibrary\steamapps\common\a_b_ Test [9]")
         );
         assert!(lib.games[1].search.contains("puzzle 20"));
         assert!(!lib.busy());

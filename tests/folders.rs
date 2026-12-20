@@ -14,12 +14,12 @@ fn walk_all_game_directories() -> anyhow::Result<()> {
     let mut files = 0;
     let mut total = 0u64;
     let started = Instant::now();
-    for dir in fs::read_dir(&drive)? {
+    for dir in fs::read_dir(drive.join("SteamLibrary/steamapps/common"))? {
         let dir = dir?;
-        if !dir.file_name().to_string_lossy().ends_with(']') || !dir.file_type()?.is_dir() {
+        if !dir.file_type()?.is_dir() {
             continue;
         }
-        let mut pending = vec![dir.path().join("Files")];
+        let mut pending = vec![dir.path()];
         games += 1;
         while let Some(folder) = pending.pop() {
             directories += 1;

@@ -21,7 +21,7 @@ The last group can protect up to half of the current reader budget in decoded by
 
 ## Files of 64 MiB or more
 
-There is no speculative download for these files. Each request fetches only missing SteamPipe chunks that intersect the requested range. Concurrent callers share the transfer. SteamFS verifies and retains each decoded chunk in the adaptive RAM window and copies only requested bytes. A chunk shared with a higher-priority file is promoted on demand. Eviction or unmount releases the data. Windows can still cache filesystem pages.
+SteamFS records up to 16,384 distinct archive chunk IDs in request order during the first 90 seconds after a preload trigger. The per-account `metadata/<profile>/<app>.launch` file holds up to 320 KiB of IDs and no game bytes. Remove it while unmounted to forget the sequence. On later launches, matching IDs from current unmodified assets are interleaved with small-file chunks. Unseen archive chunks remain demand-only. Each request fetches only missing SteamPipe chunks that intersect the requested range. Concurrent callers share the transfer. SteamFS verifies and retains each decoded chunk in the adaptive RAM window and copies only requested bytes. A chunk shared with a higher-priority file is promoted on demand. Eviction or unmount releases the data. Windows can still cache filesystem pages.
 
 ## Testing
 

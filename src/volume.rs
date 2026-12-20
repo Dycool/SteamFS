@@ -19,6 +19,7 @@ use windows::Win32::Foundation::*;
 use winfsp::{FspError, Result, U16CStr, filesystem::*};
 
 mod index;
+mod launch;
 use index::{Index, List};
 fn manifest_path(f: &steamwire::cdn::FileData) -> Option<(String, bool)> {
     let relative = f.file_name.replace('/', r"\");
@@ -128,6 +129,18 @@ impl Item {
         }
     }
     fn writable(&self) -> Result<()> {
+        if self.row.app == u32::MAX
+            && matches!(
+                key(&self.full).as_str(),
+                "STEAMLIBRARY"
+                    | r"STEAMLIBRARY\STEAMAPPS"
+                    | r"STEAMLIBRARY\STEAMAPPS\TEMP"
+                    | r"STEAMLIBRARY\STEAMAPPS\SHADERCACHE"
+                    | r"STEAMLIBRARY\STEAMAPPS\COMPATDATA"
+            )
+        {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
         if self.row.app == 0 || self.row.path.is_empty() || self.removed {
             return Err(STATUS_ACCESS_DENIED.into());
         }
@@ -183,6 +196,7 @@ struct Root {
 }
 #[derive(Default)]
 struct Preload {
+    record: Option<tokio::sync::mpsc::Sender<launch::Id>>,
     files: Vec<std::sync::Weak<RwLock<Item>>>,
     executables: Vec<String>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -197,6 +211,7 @@ pub struct Volume {
     overlay: Option<Overlay>,
     tree: RwLock<Tree>,
     roots: HashMap<String, Root>,
+    common: HashMap<String, Vec<String>>,
     preloads: parking_lot::Mutex<HashMap<u32, Preload>>,
     sizes: parking_lot::Mutex<HashMap<u32, (u64, bool)>>,
     recent: parking_lot::Mutex<std::collections::VecDeque<(u32, Arc<List>)>>,
@@ -249,6 +264,7 @@ impl Volume {
             overlay,
             tree: RwLock::new(tree),
             roots,
+            common: Default::default(),
             preloads: Default::default(),
             sizes: Default::default(),
             recent: Default::default(),
@@ -268,6 +284,9 @@ impl Volume {
     fn resize(&self, app: u32, old: u64, new: u64) {
         if old != new {
             let mut sizes = self.sizes.lock();
+            if app >= u32::MAX - 8 {
+                return;
+            }
             let size = &mut sizes.entry(app).or_default().0;
             *size = size.saturating_sub(old).saturating_add(new);
         }
@@ -282,7 +301,11 @@ impl Volume {
         self.runtime.spawn(async move {
             let mut dirs = fs.roots.keys().cloned().collect::<Vec<_>>();
             dirs.sort();
-            let ids = dirs.iter().map(|dir| fs.roots[dir].app).collect::<Vec<_>>();
+            let ids = dirs
+                .iter()
+                .map(|dir| fs.roots[dir].app)
+                .filter(|id| fs.session.install_dir(*id).is_none())
+                .collect::<Vec<_>>();
             let work = async {
                 stream::iter(ids.chunks(32).map(<[_]>::to_vec).collect::<Vec<_>>())
                     .for_each_concurrent(3, |batch| {
@@ -312,6 +335,9 @@ impl Volume {
                             let _ = tokio::task::spawn_blocking(move || {
                                 if !stop.load(Ordering::Relaxed) && fs.session.connected() {
                                     let root = &fs.roots[&dir];
+                                    if fs.shared(root).is_some_and(|g| g.first() != Some(&dir)) {
+                                        return;
+                                    }
                                     if let Err(e) = fs.index(root) {
                                         eprintln!("Folder index {}: {e}", root.app);
                                     }
@@ -329,7 +355,7 @@ impl Volume {
         })
     }
     fn index(&self, root: &Root) -> anyhow::Result<Option<Arc<Index>>> {
-        if !self.browsing.load(Ordering::Relaxed) {
+        if !self.browsing.load(Ordering::Relaxed) || self.shared(root).is_some() {
             self.ensure_loaded(root)?;
             return Ok(None);
         }
@@ -412,6 +438,19 @@ impl Volume {
         })
     }
     fn root_for<'a>(&self, p: &'a str) -> Option<(&Root, &'a str)> {
+        if !self.common.is_empty() {
+            let mut parts = p.splitn(5, '\\');
+            if !parts.next()?.eq_ignore_ascii_case("SteamLibrary") {
+                return None;
+            }
+            if !parts.next()?.eq_ignore_ascii_case("steamapps")
+                || !parts.next()?.eq_ignore_ascii_case("common")
+            {
+                return None;
+            }
+            let dir = self.common.get(&key(parts.next()?))?.first()?;
+            return Some((self.roots.get(dir)?, parts.next().unwrap_or("")));
+        }
         let (game, part) = p.split_once('\\')?;
         let root = self.roots.get(&key(game))?;
         let (files, relative) = part.split_once('\\').unwrap_or((part, ""));
@@ -431,6 +470,75 @@ impl Volume {
         }
         recent.push_back((app, list.clone()));
         Ok(list)
+    }
+    pub fn game_path(&self, dir: &str) -> Option<&str> {
+        self.roots.get(&key(dir)).map(|r| r.prefix.as_str())
+    }
+    pub fn steam_library(&mut self) -> anyhow::Result<()> {
+        let db = self.overlay.as_ref().context("Missing library storage")?;
+        // Independent, immovable roots prevent cross-directory renames into
+        // game content and keep the Steam client metadata separate from saves.
+        let mut map = Tree::new();
+        let id = u32::MAX;
+        map.insert(String::new(), item("", Row::empty(id, String::new(), 1)));
+        for row in db.rows(id)? {
+            if row.kind < 0 {
+                continue;
+            }
+            ensure!(
+                clean(&row.path) && row.base == 0,
+                "Invalid library metadata"
+            );
+            let path = row.path.clone();
+            let node = item(&path, row);
+            node.write().modified = true;
+            map.insert(key(&path), node);
+        }
+        // Keep Steam's own libraryfolder.vdf and steam.dll across remounts.
+        for path in [
+            "SteamLibrary",
+            r"SteamLibrary\steamapps",
+            r"SteamLibrary\steamapps\temp",
+            r"SteamLibrary\steamapps\shadercache",
+            r"SteamLibrary\steamapps\compatdata",
+            r"SteamLibrary\steamapps\common",
+            r"SteamLibrary\steamapps\downloading",
+            r"SteamLibrary\steamapps\workshop",
+        ] {
+            let protected = matches!(name(path), "common" | "downloading" | "workshop");
+            if let Some(node) = map.get(&key(path)) {
+                ensure!(node.read().row.kind == 1, "File conflicts with {path}");
+            }
+            map.insert(
+                key(path),
+                item(
+                    path,
+                    Row::empty(if protected { 0 } else { id }, path.to_owned(), 1),
+                ),
+            );
+        }
+        let mut games = self.roots.iter_mut().collect::<Vec<_>>();
+        games.sort_by_key(|(_, r)| r.app);
+        for (dir, r) in games {
+            ensure!(r.app > 0 && r.app < u32::MAX - 8);
+            let install = self
+                .session
+                .install_dir(r.app)
+                .filter(|s| clean(s) && !s.contains('\\'))
+                .unwrap_or_else(|| name(parent(&r.prefix)).to_owned());
+            let group = self.common.entry(key(&install)).or_default();
+            group.push(dir.clone());
+            r.prefix = format!(r"SteamLibrary\steamapps\common\{install}");
+            if group.len() > 1 {
+                continue;
+            }
+            map.insert(
+                key(&r.prefix),
+                item(&r.prefix, Row::empty(r.app, String::new(), 1)),
+            );
+        }
+        *self.tree.write() = map;
+        Ok(())
     }
     pub fn preview(&self, app: u32) -> anyhow::Result<()> {
         ensure!(self.overlay.is_none() && self.roots.is_empty());
@@ -578,10 +686,7 @@ impl Volume {
         let mut plan = Preload::default();
         for node in map.values() {
             let f = node.read();
-            if !f.modified
-                && f.asset.is_some()
-                && (1..crate::reader::LARGE_FILE).contains(&f.row.size)
-            {
+            if !f.modified && f.asset.is_some() && f.row.size > 0 {
                 plan.files.push(Arc::downgrade(node));
             }
             details.size = details.size.saturating_add(f.row.size);
@@ -600,8 +705,16 @@ impl Volume {
         plan.executables = details.executables.iter().map(|p| key(p)).collect();
         self.preloads.lock().insert(app, plan);
         let mut tree = self.tree.write();
-        self.sizes.lock().insert(app, (details.size, true));
-        tree.extend(map);
+        // Shared installs (for example Source mods) expose one copy of each path.
+        // Load members in app-ID order. Never overwrite an existing writable node.
+        let mut added = 0u64;
+        for (path, node) in map {
+            if let std::collections::btree_map::Entry::Vacant(slot) = tree.entry(path) {
+                added = added.saturating_add(node.read().row.size);
+                slot.insert(node);
+            }
+        }
+        self.sizes.lock().insert(app, (added, true));
         Ok(details)
     }
     pub fn preload(&self, app: u32, exe: Option<&str>) {
@@ -614,6 +727,19 @@ impl Volume {
             || plan.started.is_some_and(|t| t.elapsed().as_secs() < 10)
         {
             return;
+        }
+        let path = crate::steam::home().ok().map(|dir| {
+            dir.join("metadata")
+                .join(&self.session.profile)
+                .join(format!("{app}.launch"))
+        });
+        if let Some(p) = path.clone()
+            && plan.record.as_ref().is_none_or(|tx| tx.is_closed())
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel(4096);
+            plan.record = Some(tx);
+            self.runtime
+                .spawn(launch::record(p, rx, self.index_stop.subscribe()));
         }
         let nodes = plan.files.clone();
         let reader = self.reader.clone();
@@ -644,13 +770,39 @@ impl Volume {
                 )
             });
             let _ = crate::steam::while_signed_in(&status, async {
-                reader.warm(files, stop).await;
+                let ids = if let Some(p) = path {
+                    tokio::task::spawn_blocking(move || launch::load(&p))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                reader.warm(files, &ids, stop).await;
                 Ok(())
             })
             .await;
         }));
     }
+    fn shared(&self, root: &Root) -> Option<&Vec<String>> {
+        self.common
+            .get(&key(name(&root.prefix)))
+            .filter(|group| group.len() > 1)
+    }
     fn ensure_loaded(&self, root: &Root) -> anyhow::Result<Arc<Details>> {
+        if let Some(group) = self.shared(root) {
+            let mut requested = None;
+            for dir in group {
+                let member = &self.roots[dir];
+                let result = member
+                    .loaded
+                    .lock()
+                    .get(|| self.load(member.app, &member.prefix, None));
+                if member.app == root.app {
+                    requested = Some(result);
+                }
+            }
+            return requested.context("Missing shared game")?;
+        }
         root.loaded
             .lock()
             .get(|| self.load(root.app, &root.prefix, None))
@@ -669,7 +821,10 @@ impl Volume {
             details.executables.iter().any(|e| e == exe),
             "Unknown launch target"
         );
-        let p = key(&format!(r"{dir}\Files\{exe}"));
+        let p = key(&format!(
+            r"{}\{exe}",
+            self.game_path(dir).context("Unknown game")?
+        ));
         let tree = self.tree.read();
         let f = tree.get(&p).context("Executable was removed")?.read();
         ensure!(
@@ -689,8 +844,10 @@ impl Volume {
         Ok(())
     }
     fn lookup(&self, p: &str) -> Result<Node> {
-        if p.matches('\\').count() >= 2 {
-            self.resolve(p)?;
+        if let Some((root, rel)) = self.root_for(p)
+            && !rel.is_empty()
+        {
+            self.ensure_loaded(root).map_err(io)?;
         }
         self.tree
             .read()
@@ -770,7 +927,15 @@ impl Volume {
         } else {
             format!(r"{}\{n}", dir.row.path)
         };
-        Ok((dir.row.app, rel, format!(r"{}\{n}", dir.full)))
+        Ok((
+            dir.row.app,
+            rel,
+            if dir.full.is_empty() {
+                n.to_owned()
+            } else {
+                format!(r"{}\{n}", dir.full)
+            },
+        ))
     }
 }
 fn has_children(map: &Tree, k: &str) -> bool {
@@ -865,7 +1030,11 @@ impl FileSystemContext for Drive {
     }
     fn get_volume_info(&self, out: &mut VolumeInfo) -> Result<()> {
         out.set_volume_label("SteamFS");
-        out.free_size = self.overlay.as_ref().map_or(0, Overlay::free_space);
+        out.free_size = if self.common.is_empty() {
+            self.overlay.as_ref().map_or(0, Overlay::free_space)
+        } else {
+            0
+        };
         out.total_size = out.free_size.saturating_add(self.usage().0);
         Ok(())
     }
@@ -958,12 +1127,30 @@ impl FileSystemContext for Drive {
                 if self.session.status.borrow().is_some() {
                     return Err(STATUS_NETWORK_SESSION_EXPIRED.into());
                 }
+                let asset = f.asset.as_ref().ok_or(STATUS_IO_DEVICE_ERROR)?;
+                if !f.modified
+                    && asset.file.total_size >= crate::reader::LARGE_FILE
+                    && let Some(tx) = self
+                        .preloads
+                        .lock()
+                        .get(&r.app)
+                        .and_then(|p| p.record.clone())
+                    && !tx.is_closed()
+                {
+                    let chunks = &asset.file.chunks;
+                    let first = chunks
+                        .partition_point(|c| c.offset + u64::from(c.uncompressed_length) <= a);
+                    for c in chunks[first..]
+                        .iter()
+                        .take_while(|c| c.offset < a + count as u64)
+                    {
+                        if let Ok(id) = c.chunk_id.as_slice().try_into() {
+                            let _ = tx.try_send(id);
+                        }
+                    }
+                }
                 self.runtime
-                    .block_on(self.reader.read(
-                        f.asset.as_ref().ok_or(STATUS_IO_DEVICE_ERROR)?,
-                        a,
-                        &mut span[..count],
-                    ))
+                    .block_on(self.reader.read(asset, a, &mut span[..count]))
                     .map_err(io)?;
                 if self.session.status.borrow().is_some() {
                     return Err(STATUS_NETWORK_SESSION_EXPIRED.into());
@@ -1290,6 +1477,7 @@ mod tests {
                 .map(|a| (a.file.file_name.replace('\\', "/").to_lowercase(), &a.file))
                 .collect();
             let mut seen = std::collections::HashSet::new();
+            let mut learned = Vec::<launch::Id>::new();
             let (mut requests, mut hits, mut skipped, mut old_wire, mut wire, mut ram) =
                 (0, 0, 0, 0u64, 0u64, 0u64);
             for line in std::fs::read_to_string(trace)?.lines() {
@@ -1315,6 +1503,9 @@ mod tests {
                         old_wire += u64::from(c.compressed_length);
                     }
                     if fresh {
+                        if f.total_size >= LARGE_FILE {
+                            learned.push(c.chunk_id.as_slice().try_into()?);
+                        }
                         hit = false;
                         wire += u64::from(c.compressed_length);
                         ram += u64::from(c.uncompressed_length);
@@ -1328,6 +1519,42 @@ mod tests {
                 seen.len()
             );
             ensure!(requests > 0 && !seen.is_empty());
+            if std::env::var_os("STEAMFS_PROBE_HISTORY").is_some() {
+                let archives: Vec<_> = assets
+                    .iter()
+                    .filter(|a| a.file.total_size >= LARGE_FILE)
+                    .cloned()
+                    .collect();
+                let sample = &learned[..learned.len().min(1024)];
+                let parallel = crate::number("STEAMFS_TRANSFERS", 32, 2, 64)?;
+                let r = {
+                    let _enter = rt.enter();
+                    Reader::new(crate::predict::Mode::Auto, 2048, parallel)
+                };
+                let t = std::time::Instant::now();
+                rt.block_on(r.warm(archives, sample, volume.index_stop.subscribe()));
+                let elapsed = t.elapsed().as_secs_f64();
+                let stats = r.snapshot();
+                println!(
+                    "History sample {:.1} MiB/s over {elapsed:.2}s, {}",
+                    stats.wire as f64 / MIB as f64 / elapsed,
+                    r.stats()
+                );
+                ensure!(
+                    stats.issued == sample.len() as u64 && stats.errors == 0 && !sample.is_empty()
+                );
+                if std::env::var_os("STEAMFS_SEED_HISTORY").is_some() {
+                    use std::io::Write;
+                    let dir = crate::steam::home()?
+                        .join("metadata")
+                        .join(&volume.session.profile);
+                    std::fs::create_dir_all(&dir)?;
+                    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+                    tmp.write_all(learned.as_flattened())?;
+                    tmp.persist_noclobber(dir.join("730.launch"))?;
+                    println!("Saved {} archive IDs", learned.len());
+                }
+            }
             return Ok(());
         }
         if std::env::var_os("STEAMFS_COMPARE_TRANSFERS").is_some() {
@@ -1411,7 +1638,7 @@ mod tests {
             Ok(data)
         };
         let expected = sample(&cold)?;
-        rt.block_on(reader.warm(files.clone(), volume.index_stop.subscribe()));
+        rt.block_on(reader.warm(files.clone(), &[], volume.index_stop.subscribe()));
         let before = reader.snapshot();
         assert_eq!(expected, sample(&reader)?);
         assert_eq!(reader.snapshot().misses, before.misses);

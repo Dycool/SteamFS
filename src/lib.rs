@@ -28,7 +28,7 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
     );
     Ok(value)
 }
-const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
+const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
 
 pub fn start() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -133,7 +133,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     }
     let (app, depot, drive) = match args.as_slice() {
         ["library" | "unmount", d] => (None, None, *d),
-        ["game" | "check-game" | "preview", a, d] => (Some(a.parse()?), None, *d),
+        ["game" | "check-game" | "preview" | "steam-library", a, d] => (Some(a.parse()?), None, *d),
         ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
         _ => bail!("{USAGE}"),
     };
@@ -170,6 +170,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         None => number("STEAMFS_TRANSFERS", 32, 2, 64)?,
     };
     let check = args[0].starts_with("check");
+    let layout = args[0] == "steam-library";
     let preview = args[0] == "preview";
     let writable = depot.is_none() && !check && !preview;
     println!("Rust SteamFS {mode:?}, RAM ceiling {cap} MiB, {transfers} slots");
@@ -212,7 +213,12 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
             &std::env::var_os("STEAMFS_OVERLAY_ROOT")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| home.join("overlays"))
-                .join(&session.profile),
+                .join(&session.profile)
+                .join(if layout {
+                    format!("steam-library-{}", app.context("Missing app")?)
+                } else {
+                    String::new()
+                }),
         )?)
     } else {
         None
@@ -223,13 +229,28 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     };
     let status = session.status.clone();
     let catalog = events.map(|_| games.clone());
-    let fs = Arc::new(Volume::library(
-        rt.handle().clone(),
-        session,
-        reader.clone(),
-        games,
-        overlay,
-    ));
+    if layout || app.is_none() {
+        use futures::{StreamExt, stream};
+        let ids = games.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let prime = stream::iter(ids.chunks(64)).for_each_concurrent(4, |batch| async {
+            let _ = session.prime(batch).await;
+        });
+        rt.block_on(async {
+            tokio::select! {
+                _=prime=>{},
+                _=tokio::time::sleep(Duration::from_secs(15))=>{},
+                _=cancelled(&stop)=>{}
+            }
+        });
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+    }
+    let mut volume = Volume::library(rt.handle().clone(), session, reader.clone(), games, overlay);
+    if layout || app.is_none() {
+        volume.steam_library()?;
+    }
+    let fs = Arc::new(volume);
     let view = Arc::downgrade(&fs);
     let closing = fs.closing.clone();
     if let Some(id) = app {
@@ -255,7 +276,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         .file_info_timeout(
             if writable && std::env::var("STEAMFS_WINDOWS_CACHE").as_deref() == Ok("0") {
                 0
-            } else if app.is_none() {
+            } else if app.is_none() || layout {
                 2000
             } else {
                 u32::MAX

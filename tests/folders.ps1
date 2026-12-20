@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [System.IO.DriveInfo]::new($Drive)
 if ($root.VolumeLabel -ne 'SteamFS') { throw 'Expected a mounted SteamFS library' }
-$games = @($root.RootDirectory.GetDirectories() | Where-Object { $_.Name -match '\[\d+\]$' } | Sort-Object Name)
+$games = @([System.IO.DirectoryInfo]::new((Join-Path $root.RootDirectory.FullName 'SteamLibrary\steamapps\common')).GetDirectories() | Sort-Object Name)
 if (!$games.Count) { throw 'No SteamFS game folders found' }
 for ($pass = 1; $pass -le $Passes; $pass++) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -17,16 +17,16 @@ for ($pass = 1; $pass -le $Passes; $pass++) {
             $process = Get-Process -Id $MountProcess
             if ($process.PrivateMemorySize64 -gt 3GB) { throw 'Stopped at 3 GiB of private memory' }
         }
-        $app = [regex]::Match($game.Name,'\[(\d+)\]$').Groups[1].Value
+        $app = $game.Name
         $count = 0
         $errorCode = 0
         $timer = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $files = [System.IO.DirectoryInfo]::new((Join-Path $game.FullName 'Files'))
+            $files = $game
             $count = $files.GetFileSystemInfos().Length
         } catch { $errorCode = $_.Exception.GetBaseException().HResult }
         $timer.Stop()
-        [pscustomobject]@{Pass=$pass; AppId=$app; Entries=$count; ErrorCode=$errorCode; Ms=[math]::Round($timer.Elapsed.TotalMilliseconds,3)}
+        [pscustomobject]@{Pass=$pass; Directory=$app; Entries=$count; ErrorCode=$errorCode; Ms=[math]::Round($timer.Elapsed.TotalMilliseconds,3)}
     }
     $clock.Stop()
     if ($Csv) { $rows | Export-Csv -LiteralPath $Csv -Append:($pass -gt 1) }

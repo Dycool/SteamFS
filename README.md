@@ -9,7 +9,7 @@
 
 **Browse your Steam library on a virtual drive and stream game data directly from Steam.** SteamFS hosts no game files. The Rust desktop app and CLI share the same reader and local write overlay.
 
-- 🎮 **Virtual library** — open a game’s `Files` folder in Explorer or use **Folder** in the library.
+- 🎮 **Virtual library** — open a game’s install folder in Explorer or use **Folder** in the library.
 - ⚡ **Parallel reads** — fetch SteamPipe chunks on demand and predict upcoming reads in RAM.
 - 📊 **Live dashboard** — see transfer speed, memory, prediction hits, latency and errors.
 - 💾 **Local writes** — persist changes made in game folders without copying entire remote files.
@@ -22,8 +22,8 @@
 2. Run **SteamFS.exe**. If prompted, install [WinFsp](https://winfsp.dev/rel/) and click **Check again**. SteamFS loads the installed x64 runtime directly from the registered WinFsp folder. The Windows driver remains a separate prerequisite.
 3. Click **Sign in with Steam**. Scan the private QR code with Steam Guard and approve the SteamFS sign-in. Signing in leaves the drive unmounted.
 4. Choose a free drive letter and RAM ceiling. Click **Mount library**. Future mounts use your saved login.
-5. Open **Library** and search by title or App ID. Click **Folder** to browse the game directly. Select the title to check its manifests and any restricted depots. Single-click for details. Double-click a title to preload files smaller than 64 MiB into available RAM. Direct launches also start preloading. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
-6. You can also use **Open in Explorer** to launch a compatible executable inside `S:\Title [AppID]\Files\`. The separate **Play via Steam** shortcut sends the ID to the desktop Steam client. Steam can choose an installed copy or prompt to install. SteamFS does not register games as installed.
+5. Open **Library** and search by title or App ID. Click **Folder** to browse the game directly. Select the title to check its manifests and any restricted depots. Single-click for details. Double-click a title to preload small files and previously requested archive chunks into available RAM. Direct launches also start preloading. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
+6. Open a game under `S:\SteamLibrary\steamapps\common\<installdir>` in Explorer. SteamFS uses Steam product information where available and falls back to the title and App ID. Games sharing an install directory share a folder. The first loaded file wins on path collisions.
 7. Close games and open files before selecting **Unmount drive**. SteamFS waits for the process it started directly. A launcher may exit before the game it starts, so close those games separately. The temporary reader window is released. Local writes survive.
 
 ### Windows tray
@@ -53,9 +53,9 @@ SteamFS asks Steam for game information in batches and prepares directory listin
 
 A small read can require a complete encrypted, compressed SteamPipe chunk. SteamFS shares in-flight requests, verifies decoded lengths, checksums and manifest chunk IDs, and copies only requested ranges. Automatic read prediction starts with nearby chunks, follows sequential streams or repeating strides and backs off on unrelated jumps. The RAM window adjusts to available memory, with a configurable ceiling from 32 MiB to 50% of physical RAM, rounded down to whole MiB. The default is the smaller of 8 GiB and that ceiling. This limit covers the reader's budget. Windows caching, paging, network buffers, the game and other process allocations are separate.
 
-Before mounting, set **Simultaneous chunk transfers** from 2 to 64 (default 32). Unmount to change it. At 2, background preloading is disabled. SteamFS reserves capacity for demand reads from files up to 256 KiB and gives them priority in RAM. For files of 64 MiB or more, SteamFS fetches only chunks covering requested ranges and reuses them in RAM. Chunks from files of at least 128 MiB are discarded before ordinary demand chunks. See [small-file cache policy and test procedure](docs/SMALL_FILE_CACHE.md).
+Before mounting, set **Simultaneous chunk transfers** from 2 to 64 (default 32). Unmount to change it. At 2, background preloading is disabled. SteamFS reserves capacity for demand reads from files up to 256 KiB and gives them priority in RAM. For files of 64 MiB or more, SteamFS retains requested chunks in RAM and can preload previously requested chunks on subsequent launches. Chunks from files of at least 128 MiB are discarded before ordinary demand chunks. See [small-file cache policy and test procedure](docs/SMALL_FILE_CACHE.md).
 
-SteamFS has no SSD download cache. The only installed-game comparison is an opt-in test. App writes under `Files` go into a per-profile SQLite database in `%LOCALAPPDATA%\SteamFS\overlays`. Treat that directory as save data. Back it up while unmounted. A changed base manifest can prevent reuse of partial changes. SteamFS refuses to combine those changes with mismatched content.
+SteamFS has no SSD download cache. The only installed-game comparison is an opt-in test. App writes under game folders go into a per-profile SQLite database in `%LOCALAPPDATA%\SteamFS\overlays`. Treat that directory as save data. Back it up while unmounted. A changed base manifest can prevent reuse of partial changes. SteamFS refuses to combine those changes with mismatched content.
 
 ### Current limits
 
@@ -94,7 +94,7 @@ cargo build --locked --release --bins
 .\target\release\steamfs.exe
 ```
 
-With an authenticated library mounted, run `./tests/folders.ps1 -Drive S: -Passes 2` in PowerShell to time each game's immediate `Files` listing. Add `-Csv results.csv` for per-game counts, errors and timings. For a recursive size check, set `$env:STEAMFS_LIBRARY_ROOT = 'S:\'` and run `cargo test --release --test folders -- --ignored --nocapture`. These tests do not read game contents.
+With an authenticated library mounted, run `./tests/folders.ps1 -Drive S: -Passes 2` in PowerShell to time each game's immediate directory listing. Add `-Csv results.csv` for per-game counts, errors and timings. For a recursive size check, set `$env:STEAMFS_LIBRARY_ROOT = 'S:\'` and run `cargo test --release --test folders -- --ignored --nocapture`. These tests do not read game contents.
 
 GitHub Actions runs formatting, Clippy, tests and a Windows build on pushes to main and pull requests. A pushed `v*` tag also publishes a prerelease ZIP and SHA-256 checksum. Builds are unsigned.
 
@@ -112,6 +112,8 @@ The dashboard delegates CS2 to Steam, which chooses its registered copy or offer
 
 Run `SteamFS.exe preview 730 T:` with an unused letter. It reads the install directory from Steam product info and mounts the selected base depots under `T:\SteamLibrary\steamapps\common\<installdir>`. It opens no save database, exposes no local changes, and rejects writes including update staging. Stop with `SteamFS.exe unmount T:`.
 
-This layout experiment does not create app manifests, edit libraryfolders.vdf or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. Keep the writable game mount out of Steam Storage.
+This layout experiment does not create app manifests, edit libraryfolders.vdf or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. The dashboard and `library S:` use the same paths with writable game overlays. The experimental `steam-library 730 T:` command mounts a single game with its own separate overlay.
 
-For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\Title [AppID]\Files"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.
+Selecting the drive in Steam Storage lets Steam create its own library metadata under `S:\SteamLibrary`. Steam can report zero installed apps because SteamFS does not generate installation manifests. Use the SteamFS dashboard to browse the catalog. Keep native installs, updates and workshop downloads on a normal Steam drive. The virtual library reports zero available install space. Local saves still use the overlay drive and some games may check free space before writing.
+
+For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\SteamLibrary\steamapps\common\<installdir>"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.

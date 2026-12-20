@@ -145,16 +145,14 @@ impl Cache {
     }
     fn warm_slot(&mut self, c: &ChunkData, size: u64) -> Option<Arc<Slot>> {
         let cost = c.uncompressed_length as usize + 2 * c.compressed_length as usize;
-        if size >= LARGE_FILE || cost > self.budget.saturating_sub(self.bytes) {
+        if cost > self.budget.saturating_sub(self.bytes) {
             return None;
         }
         self.reserve(c, true, size)
     }
     fn reserve(&mut self, c: &ChunkData, spec: bool, size: u64) -> Option<Arc<Slot>> {
         let id: [u8; 20] = c.chunk_id.as_slice().try_into().ok()?;
-        if spec && size >= LARGE_FILE {
-            return None;
-        }
+
         let low_priority = size >= LOW_PRIORITY_FILE;
         let protect = !spec && size <= SMALL_FILE;
         self.clock += 1;
@@ -427,38 +425,64 @@ impl Reader {
 
     // Never queue a speculative waiter ahead of the game. Keep two transfer
     // permits available and do not evict prior work to warm another chunk.
-    pub async fn warm(&self, files: Vec<Arc<Asset>>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    pub async fn warm(
+        &self,
+        files: Vec<Arc<Asset>>,
+        history: &[[u8; 20]],
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
         if self.parallel <= 2 || self.mode == Mode::Demand || *stop.borrow() {
             return;
         }
         let started = std::time::Instant::now();
-        let count = files.len();
-        let completed = std::sync::atomic::AtomicUsize::new(0);
-        let work = stream::iter(files).for_each_concurrent(self.parallel - 2, |file| {
-            let completed = &completed;
-            async move {
-                if file.file.total_size >= LARGE_FILE {
-                    return;
-                }
-                for chunk in &file.file.chunks {
-                    let _permit = loop {
-                        if let Some(permit) = self.transfers.speculative() {
-                            break permit;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    };
-                    let slot = self.cache.lock().warm_slot(chunk, file.file.total_size);
-                    if let Some(slot) = slot
-                        && self.fill(&file, chunk, &slot).await.is_ok()
-                    {
-                        completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut positions = HashMap::new();
+        let wanted: std::collections::HashSet<_> = history.iter().copied().collect();
+        let mut queue = Vec::new();
+        for (f, file) in files.iter().enumerate() {
+            if file.file.total_size < LARGE_FILE {
+                queue.extend((0..file.file.chunks.len()).map(|i| (f, i)));
+            } else if !wanted.is_empty() {
+                for (i, c) in file.file.chunks.iter().enumerate() {
+                    if wanted.contains(c.chunk_id.as_slice()) {
+                        positions.insert(c.chunk_id.as_slice(), (f, i));
                     }
+                }
+            }
+        }
+        let learned = history
+            .iter()
+            .filter_map(|id| positions.remove(id.as_slice()));
+        let mut small = queue.into_iter();
+        let mut jobs = Vec::new();
+        for job in learned {
+            jobs.extend(small.by_ref().take(1));
+            jobs.push(job);
+        }
+        jobs.extend(small);
+        let count = jobs.len();
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        let work = stream::iter(jobs).for_each_concurrent(self.parallel - 2, |(f, i)| {
+            let completed = &completed;
+            let file = &files[f];
+            async move {
+                let chunk = &file.file.chunks[i];
+                let _permit = loop {
+                    if let Some(permit) = self.transfers.speculative() {
+                        break permit;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                };
+                let slot = self.cache.lock().warm_slot(chunk, file.file.total_size);
+                if let Some(slot) = slot
+                    && self.fill(file, chunk, &slot).await.is_ok()
+                {
+                    completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         });
         tokio::select! {
             _=stop.changed()=>{},
-            _=work=>println!("Launch preload: {count} small files considered, {} new chunks in {:?}. {}",completed.load(std::sync::atomic::Ordering::Relaxed),started.elapsed(),self.stats())
+            _=work=>println!("Launch preload: {count} candidate chunks, {} new chunks in {:?}. {}",completed.load(std::sync::atomic::Ordering::Relaxed),started.elapsed(),self.stats())
         }
     }
 
@@ -623,8 +647,6 @@ mod tests {
             budget: 2,
             ..Default::default()
         };
-        assert!(c.warm_slot(&chunk(1), LARGE_FILE).is_none());
-        assert!(c.reserve(&chunk(1), true, LARGE_FILE + 1).is_none());
         let slot = c.warm_slot(&chunk(1), LARGE_FILE - 1).unwrap();
         assert!(c.warm_slot(&chunk(1), 10).is_none());
         assert!(Arc::ptr_eq(

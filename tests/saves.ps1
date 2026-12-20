@@ -1,8 +1,8 @@
 param([Parameter(Mandatory)][string]$Files)
 $ErrorActionPreference = 'Stop'
 $root = Get-Item -LiteralPath $Files
-if ($root.Name -ne 'Files' -or [IO.DriveInfo]::new($root.PSDrive.Root).VolumeLabel -ne 'SteamFS') {
-    throw 'Select the Files directory of a mounted SteamFS game'
+if (($root.Name -ne 'Files' -and $root.Parent.FullName -ne (Join-Path $root.PSDrive.Root 'SteamLibrary\steamapps\common')) -or [IO.DriveInfo]::new($root.PSDrive.Root).VolumeLabel -ne 'SteamFS') {
+    throw 'Select the install directory of a mounted SteamFS game'
 }
 $work = Join-Path $root.FullName ([Guid]::NewGuid().ToString('N'))
 $backup = "$work-backup"
