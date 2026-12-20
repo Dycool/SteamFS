@@ -15,8 +15,8 @@ use tokio::sync::{OnceCell, Semaphore};
 use zeroize::Zeroizing;
 
 pub const MIB: usize = 1 << 20;
-const LARGE_FILE: u64 = 64 * MIB as u64;
-const SMALL_FILE: u64 = 256 * 1024;
+pub(crate) const LARGE_FILE: u64 = 64 * MIB as u64;
+pub(crate) const SMALL_FILE: u64 = 256 * 1024;
 
 fn half_mib(total: u64) -> usize {
     (total / 2 / MIB as u64) as usize
@@ -185,8 +185,18 @@ impl Cache {
         }
         true
     }
+    fn warm_slot(&mut self, c: &ChunkData, size: u64) -> Option<Arc<Slot>> {
+        let cost = c.uncompressed_length as usize + 2 * c.compressed_length as usize;
+        if size >= LARGE_FILE || cost > self.budget.saturating_sub(self.bytes) {
+            return None;
+        }
+        self.reserve(c, true, size)
+    }
     fn reserve(&mut self, c: &ChunkData, spec: bool, size: u64) -> Option<Arc<Slot>> {
         let id: [u8; 20] = c.chunk_id.as_slice().try_into().ok()?;
+        if size >= LARGE_FILE {
+            return None;
+        }
         let protect = !spec && size <= SMALL_FILE;
         self.clock += 1;
         if let Some(entry) = self.items.get_mut(&c.chunk_id) {
@@ -261,21 +271,64 @@ pub struct Stats {
     pub decode: u64,
     pub active: usize,
 }
+// Acquire narrower limits first: a queued archive chunk never occupies a
+// transfer slot while waiting for permission to compete with short reads.
+struct Transfers {
+    total: Arc<Semaphore>,
+    shared: Arc<Semaphore>,
+    archives: Arc<Semaphore>,
+    background: Arc<Semaphore>,
+}
+type Permit = tokio::sync::OwnedSemaphorePermit;
+impl Transfers {
+    fn new(n: usize) -> Self {
+        let shared = n.saturating_sub((n / 8).max(2)).max(1);
+        let lanes = shared.saturating_sub((n / 8).max(2)).max(1);
+        Self {
+            total: Arc::new(Semaphore::new(n)),
+            shared: Arc::new(Semaphore::new(shared)),
+            archives: Arc::new(Semaphore::new(lanes)),
+            background: Arc::new(Semaphore::new(lanes)),
+        }
+    }
+    async fn demand(&self, size: u64) -> Result<(Option<(Permit, Permit)>, Permit)> {
+        let bulk = if size > SMALL_FILE {
+            Some((
+                self.archives.clone().acquire_owned().await?,
+                self.shared.clone().acquire_owned().await?,
+            ))
+        } else {
+            None
+        };
+        Ok((bulk, self.total.clone().acquire_owned().await?))
+    }
+    fn speculative(&self, size: u64) -> Option<(Option<Permit>, Permit, Permit, Permit)> {
+        let bulk = if size >= LARGE_FILE {
+            Some(self.archives.clone().try_acquire_owned().ok()?)
+        } else {
+            None
+        };
+        let bg = self.background.clone().try_acquire_owned().ok()?;
+        let shared = self.shared.clone().try_acquire_owned().ok()?;
+        let mut slots = self.total.clone().try_acquire_many_owned(3).ok()?;
+        Some((bulk, bg, shared, slots.split(1)?))
+    }
+}
 pub struct Reader {
     cache: Mutex<Cache>,
-    limit: Arc<Semaphore>,
+    transfers: Transfers,
     mode: Mode,
     maximum: usize,
-    bypass: bool,
+    parallel: usize,
 }
 impl Reader {
-    pub fn new(mode: Mode, cap: usize, parallel: usize, bypass: bool) -> Arc<Self> {
+    pub fn new(mode: Mode, cap: usize, parallel: usize) -> Arc<Self> {
         let reader = Arc::new(Self {
             cache: Mutex::default(),
-            limit: Arc::new(Semaphore::new(parallel)),
+            transfers: Transfers::new(parallel),
             mode,
             maximum: cap * MIB,
-            bypass,
+            parallel,
         });
         let mut sys = sysinfo::System::new();
         reader.adjust(&mut sys);
@@ -344,7 +397,7 @@ impl Reader {
             .get_or_init(|| async {
                 let data = file.depot.fetch(c).await;
                 let mut cache = self.cache.lock();
-                let stream = self.bypass && file.file.total_size >= LARGE_FILE;
+                let stream = file.file.total_size >= LARGE_FILE;
                 if !stream {
                     cache.active -= 1;
                     if let Some(e) = cache.items.get_mut(&c.chunk_id) {
@@ -389,7 +442,7 @@ impl Reader {
         let flight = if let Some(f) = Flight::join(&self.cache, c, false) {
             f
         } else {
-            _permit = self.limit.acquire().await?;
+            _permit = self.transfers.demand(file.file.total_size).await?;
             loop {
                 if let Some(f) = Flight::join(&self.cache, c, true) {
                     break f;
@@ -409,7 +462,7 @@ impl Reader {
     }
 
     async fn part(&self, file: &Asset, c: &ChunkData, start: usize, out: &mut [u8]) -> Result<()> {
-        if self.bypass && file.file.total_size >= LARGE_FILE {
+        if file.file.total_size >= LARGE_FILE {
             return self.stream_part(file, c, start, out).await;
         }
         // A hit or an already admitted transfer never waits behind new work.
@@ -425,7 +478,7 @@ impl Reader {
         let slot = if let Some(s) = existing {
             s
         } else {
-            permit = Some(self.limit.acquire().await?);
+            permit = Some(self.transfers.demand(file.file.total_size).await?);
             loop {
                 if let Some(s) = self.cache.lock().reserve(c, false, file.file.total_size) {
                     break s;
@@ -449,13 +502,48 @@ impl Reader {
         Ok(())
     }
 
+    // Never queue a speculative waiter ahead of the game. Keep two transfer
+    // permits available and do not evict prior work to warm another chunk.
+    pub async fn warm(&self, files: Vec<Arc<Asset>>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        if self.parallel <= 2 || self.mode == Mode::Demand || *stop.borrow() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let count = files.len();
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        let work = stream::iter(files).for_each_concurrent(self.parallel - 2, |file| {
+            let completed = &completed;
+            async move {
+                if file.file.total_size >= LARGE_FILE {
+                    return;
+                }
+                for chunk in &file.file.chunks {
+                    let _permit = loop {
+                        if let Some(permit) = self.transfers.speculative(file.file.total_size) {
+                            break permit;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    };
+                    let slot = self.cache.lock().warm_slot(chunk, file.file.total_size);
+                    if let Some(slot) = slot
+                        && self.fill(&file, chunk, &slot).await.is_ok()
+                    {
+                        completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        tokio::select! {
+            _=stop.changed()=>{},
+            _=work=>println!("Launch preload: {count} small files considered, {} new chunks in {:?}. {}",completed.load(std::sync::atomic::Ordering::Relaxed),started.elapsed(),self.stats())
+        }
+    }
+
     fn prefetch(self: &Arc<Self>, file: &Arc<Asset>, i: usize) {
         // Claim and release the two demand slots atomically with admission.
-        let Ok(mut slots) = self.limit.clone().try_acquire_many_owned(3) else {
+        let Some(permit) = self.transfers.speculative(file.file.total_size) else {
             return;
         };
-        let Some(permit) = slots.split(1) else { return };
-        drop(slots);
         let Some(c) = file.file.chunks.get(i) else {
             return;
         };
@@ -473,6 +561,9 @@ impl Reader {
     // WinFsp can flush unmodified pages on truncate. Never fetch data just
     // to decide whether to skip a writeback.
     pub fn matches(&self, file: &Asset, mut offset: u64, mut bytes: &[u8]) -> bool {
+        if file.file.total_size >= LARGE_FILE {
+            return false;
+        }
         let cache = self.cache.lock();
         while !bytes.is_empty() {
             let Some(c) = file.file.chunks.get(file.index(offset)) else {
@@ -532,9 +623,11 @@ impl Reader {
         if !out.is_empty() {
             bail!("Incomplete request")
         }
-        let fetch = stream::iter(parts).buffer_unordered(16).collect::<Vec<_>>();
+        let fetch = stream::iter(parts)
+            .buffer_unordered(self.parallel)
+            .collect::<Vec<_>>();
         let predict = async {
-            if self.bypass && file.file.total_size >= LARGE_FILE {
+            if file.file.total_size >= LARGE_FILE {
                 return;
             }
             match prediction {
@@ -572,7 +665,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const BIG: u64 = 1 << 30;
+    const BIG: u64 = LARGE_FILE - 1;
     fn chunk(i: u32) -> ChunkData {
         let mut chunk_id = vec![0; 20];
         chunk_id[..4].copy_from_slice(&i.to_le_bytes());
@@ -581,6 +674,48 @@ mod tests {
             uncompressed_length: 1,
             ..Default::default()
         }
+    }
+    #[tokio::test]
+    async fn small_demand_skips_saturated_archive_queue() -> Result<()> {
+        use futures::FutureExt;
+        let t = Transfers::new(16);
+        let mut archive = Vec::new();
+        for _ in 0..12 {
+            archive.push(t.demand(LARGE_FILE).await?);
+        }
+        let waiting = t.demand(LARGE_FILE);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let a = t.speculative(100_000).unwrap();
+        let b = t.speculative(100_000).unwrap();
+        assert!(t.speculative(100_000).is_none());
+        let small = t.demand(100_000).now_or_never().unwrap()?;
+        let other = t.demand(SMALL_FILE).now_or_never().unwrap()?;
+        assert_eq!(t.total.available_permits(), 0);
+        drop((a, b, small, other, archive));
+        drop(waiting.await?);
+        assert_eq!(t.total.available_permits(), 16);
+        Ok(())
+    }
+    #[test]
+    fn warm_is_bounded_shared_and_promoted_on_read() {
+        let mut c = Cache {
+            budget: 2,
+            ..Default::default()
+        };
+        assert!(c.warm_slot(&chunk(1), LARGE_FILE).is_none());
+        assert!(c.reserve(&chunk(1), false, LARGE_FILE).is_none());
+        assert!(c.reserve(&chunk(1), true, LARGE_FILE + 1).is_none());
+        let slot = c.warm_slot(&chunk(1), LARGE_FILE - 1).unwrap();
+        assert!(c.warm_slot(&chunk(1), 10).is_none());
+        assert!(Arc::ptr_eq(
+            &slot,
+            &c.reserve(&chunk(1), false, 10).unwrap()
+        ));
+        assert_eq!((c.useful, c.protected_bytes), (1, 1));
+        drop(c.warm_slot(&chunk(2), 10).unwrap());
+        assert!(c.warm_slot(&chunk(3), 10).is_none());
+        assert_eq!(c.items.len(), 2);
     }
     #[test]
     fn bypass_releases_on_last_reader() {

@@ -47,6 +47,7 @@ pub(super) struct Library {
     work: Option<mpsc::Receiver<anyhow::Result<Reply>>>,
     child: Option<Running>,
     launching: bool,
+    pending: Option<(usize, f64)>,
 }
 impl Library {
     pub fn new(drive: char, games: Vec<(u32, String)>, volume: Weak<Volume>) -> Self {
@@ -74,12 +75,13 @@ impl Library {
             "Reading game manifests…"
         }
     }
-    fn request(&mut self, idx: usize, exe: Option<String>) {
+    fn request(&mut self, idx: usize, exe: Option<String>, warm: bool) {
         if self.busy() {
             return;
         }
         self.launching = exe.is_some();
         let game = &self.games[idx];
+        let app = game.id;
         self.selected = Some(idx);
         self.error.clear();
         if !self.launching {
@@ -102,11 +104,16 @@ impl Library {
                     .map_err(|_| anyhow::anyhow!("Drive is busy"))?;
                 anyhow::ensure!(!*lease, "Drive is unmounting");
                 let Some(exe) = exe else {
-                    return Ok(Reply::Inspected(fs.inspect(&dir)?));
+                    let details = fs.inspect(&dir)?;
+                    if warm {
+                        fs.preload(app, None);
+                    }
+                    return Ok(Reply::Inspected(details));
                 };
                 // Never pass Steam launch strings to a shell. Only a path previously
                 // matched to an original manifest entry may be launched.
                 fs.validate_launch(&dir, &exe)?;
+                fs.preload(app, None);
                 let target = root.join(exe);
                 let child = Command::new(&target)
                     .current_dir(target.parent().unwrap_or(&root))
@@ -244,11 +251,11 @@ impl Library {
             if !self.error.is_empty() {
                 ui.colored_label(WARN, &self.error);
                 if !self.busy() && ui.button("Retry").clicked() {
-                    self.request(idx, None);
+                    self.request(idx, None, false);
                 }
             }
             if launch.is_some() {
-                self.request(idx, launch);
+                self.request(idx, launch, true);
             }
             return;
         }
@@ -273,6 +280,7 @@ impl Library {
             "{} games     ·     Select a game to check available files",
             matches.len()
         )));
+        let now = ui.input(|i| i.time);
         let mut selected = None;
         ScrollArea::vertical()
             .id_salt("library_list")
@@ -281,14 +289,18 @@ impl Library {
                 for n in range {
                     let (idx, g) = matches[n];
                     ui.horizontal(|ui| {
-                        if ui
+                        let response = ui
                             .add_sized(
                                 [ui.available_width() - 159., 36.],
                                 Button::new(title(&g.name, 15.)).truncate(),
                             )
-                            .clicked()
-                        {
-                            selected = Some(idx);
+                            .on_hover_text(
+                                "Click for details or double-click to preload small files in RAM",
+                            );
+                        if response.double_clicked() {
+                            selected = Some((idx, true));
+                        } else if response.clicked() {
+                            self.pending = Some((idx, now));
                         }
                         if ui
                             .button("Folder")
@@ -304,8 +316,19 @@ impl Library {
                     });
                 }
             });
-        if let Some(idx) = selected {
-            self.request(idx, None);
+        if let Some((idx, at)) = self.pending
+            && selected.is_none()
+        {
+            if now - at >= 0.3 {
+                selected = Some((idx, false));
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+        if let Some((idx, warm)) = selected {
+            self.pending = None;
+            self.request(idx, None, warm);
         }
     }
 }

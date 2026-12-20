@@ -22,7 +22,7 @@
 2. Run **SteamFS.exe**. If prompted, install [WinFsp](https://winfsp.dev/rel/) and click **Check again**. SteamFS loads the installed x64 runtime directly from the registered WinFsp folder. The Windows driver remains a separate prerequisite.
 3. Click **Sign in with Steam**. Scan the private QR code with Steam Guard and approve the SteamFS sign-in. Signing in leaves the drive unmounted.
 4. Choose a free drive letter and RAM ceiling. Click **Mount library**. Future mounts use your saved login.
-5. Open **Library** and search by title or App ID. Click **Folder** to browse the game directly. Select the title to check its manifests and any restricted depots. Selecting a game does not pre-download its files. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
+5. Open **Library** and search by title or App ID. Click **Folder** to browse the game directly. Select the title to check its manifests and any restricted depots. Single-click for details. Double-click a title to preload files smaller than 64 MiB into available RAM. Direct launches also start preloading. **Launch from S:** starts the chosen executable directly on your selected drive. Only unmodified Windows executables listed by Steam appear here. No Steam launch arguments are forwarded.
 6. You can also use **Open in Explorer** to launch a compatible executable inside `S:\Title [AppID]\Files\`. The separate **Play via Steam** shortcut sends the ID to the desktop Steam client. Steam can choose an installed copy or prompt to install. SteamFS does not register games as installed.
 7. Close games and open files before selecting **Unmount drive**. SteamFS waits for the process it started directly. A launcher may exit before the game it starts, so close those games separately. The temporary reader window is released. Local writes survive.
 
@@ -47,13 +47,13 @@ SteamFS asks Steam for game information in batches and prepares directory listin
 
 - Windows **used space** represents the logical size of the mounted games. It starts with estimates from Steam and updates as SteamFS verifies each game's accessible manifests, removes overlapping paths and applies local changes. **Free space** reflects the local disk available for writes. Windows shows their sum as capacity.
 - A compressed per-account directory index under `%LOCALAPPDATA%\SteamFS\metadata` stores file names, sizes, directory flags and manifest IDs. It contains no file contents, chunk tables, keys or tokens. SteamFS checks ownership and manifest versions on each mount, rechecks partial listings, and requests fresh authorization before accessing file data. An updated game replaces its old index. You can delete the metadata folder while unmounted to rebuild it.
-- Opening a file for data or launching a game still requires the live manifest. SteamFS downloads chunks only for reads and their predictions. Explorer previews and antivirus software can trigger reads.
+- Opening a file for data or launching a game still requires the live manifest. Reads, predictions and launch preloading can download chunks. Explorer previews and antivirus software can trigger reads.
 
 ## How storage works
 
 A small read can require a complete encrypted, compressed SteamPipe chunk. SteamFS shares in-flight requests, verifies decoded lengths, checksums and manifest chunk IDs, and copies only requested ranges. Automatic read prediction starts with nearby chunks, follows sequential streams or repeating strides and backs off on unrelated jumps. The RAM window adjusts to available memory, with a configurable ceiling from 32 MiB to 50% of physical RAM, rounded down to whole MiB. The default is the smaller of 8 GiB and that ceiling. This limit covers the reader's budget. Windows caching, paging, network buffers, the game and other process allocations are separate.
 
-Demand reads from files up to 256 KiB stay cached preferentially, so a large map scan can reuse the rest of the cache without immediately discarding small assets. See [small-file cache policy and test procedure](docs/SMALL_FILE_CACHE.md).
+Before mounting, set **Simultaneous chunk transfers** from 2 to 64 (default 32). Unmount to change it. At 2, background preloading is disabled. SteamFS reserves capacity for demand reads from files up to 256 KiB and gives them priority in RAM. Files of 64 MiB or more always stream on demand without retention or read-ahead in SteamFS. See [small-file cache policy and test procedure](docs/SMALL_FILE_CACHE.md).
 
 SteamFS has no SSD download cache. The only installed-game comparison is an opt-in test. App writes under `Files` go into a per-profile SQLite database in `%LOCALAPPDATA%\SteamFS\overlays`. Treat that directory as save data. Back it up while unmounted. A changed base manifest can prevent reuse of partial changes. SteamFS refuses to combine those changes with mismatched content.
 
@@ -82,7 +82,7 @@ Run `SteamFS.exe` without arguments for the dashboard. The same executable accep
 | `mount 730 2347770 U:` | Single read-only depot at the root |
 | `check-game 730 U:` or `check 730 2347770 U:` | Mount read-only, sample 4 KiB and unmount |
 
-Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32 to half of physical RAM in MiB), `STEAMFS_TRANSFERS` (2–16), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
+Single-game, depot and check commands use the saved login by default and accept `--qr` for a one-time sign-in. CLI environment options include `STEAMFS_RAM_MIB` (32 to half of physical RAM in MiB), `STEAMFS_TRANSFERS` (2–64, default 32), `STEAMFS_READ_MODE` (defaults to Auto, with explicit policy overrides for CLI benchmarks) and `STEAMFS_OVERLAY_ROOT` (alternate location for local writes).
 
 ## Build
 
@@ -115,5 +115,3 @@ Run `SteamFS.exe preview 730 T:` with an unused letter. It reads the install dir
 This layout experiment does not create app manifests, edit libraryfolders.vdf or register an installation. Steam can reject read-only libraries or require writable storage for discovery, verification and patches. Keep the writable game mount out of Steam Storage.
 
 For a live Windows save rotation test, run `tests\saves.ps1 -Files "S:\Title [AppID]\Files"` with an actual game path. It creates a random temporary directory and tests replacement with backup, attributes and a populated directory move.
-
-The optional **Bypass cache for files ≥64 MiB** checkbox (CLI environment variable `STEAMFS_BYPASS_LARGE=1`) disables retention and read-ahead for large files. See [policy and tradeoffs](docs/SMALL_FILE_CACHE.md#optional-large-file-bypass).

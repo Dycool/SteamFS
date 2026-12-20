@@ -33,7 +33,7 @@ pub struct Control {
     pub events: Reporter,
     pub stop: Arc<AtomicBool>,
     pub cap: usize,
-    pub bypass: bool,
+    pub transfers: usize,
     pub connection: Option<crate::Connection>,
 }
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
@@ -115,8 +115,8 @@ struct Desktop {
     connection: Option<crate::Connection>,
     drive: char,
     cap: usize,
+    transfers: usize,
     max_cap: usize,
-    bypass: bool,
     stats: Stats,
     uptime: Duration,
     speed: VecDeque<f32>,
@@ -201,9 +201,9 @@ impl Desktop {
             renew: false,
             connection: None,
             drive: 'S',
+            transfers: 32,
             cap: max_cap.min(8192),
             max_cap,
-            bypass: false,
             stats: Stats::default(),
             uptime: Duration::ZERO,
             speed: VecDeque::new(),
@@ -238,7 +238,7 @@ impl Desktop {
             events: events.clone(),
             stop: self.stop.clone(),
             cap: self.cap,
-            bypass: self.bypass,
+            transfers: self.transfers,
             connection: self.connection.take(),
         };
         let args = if sign_in {
@@ -403,8 +403,10 @@ impl Desktop {
                         ui.selectable_value(&mut self.cap, size, memory(size));
                     }
                 });
-            ui.checkbox(&mut self.bypass, "Bypass cache for files ≥64 MiB")
-                .on_hover_text("Stream on demand. Repeated reads may download again.");
+            ui.label(hint("Simultaneous chunk transfers"));
+            ui.spacing_mut().slider_width = 184.;
+            ui.add(eframe::egui::Slider::new(&mut self.transfers, 2..=64))
+                .on_hover_text("Maximum concurrent downloads. Unmount to change this limit.");
         });
         if let Some((bytes, ready, total)) = self.library.usage() {
             ui.label(hint("Library size"));

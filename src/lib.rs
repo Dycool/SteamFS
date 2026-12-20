@@ -165,11 +165,10 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     } else {
         number("STEAMFS_RAM_MIB", max.min(8192), 32, max)?
     };
-    let bypass = match &control {
-        Some(c) => c.bypass,
-        None => number("STEAMFS_BYPASS_LARGE", 0, 0, 1)? == 1,
+    let transfers = match &control {
+        Some(c) => c.transfers,
+        None => number("STEAMFS_TRANSFERS", 32, 2, 64)?,
     };
-    let transfers = number("STEAMFS_TRANSFERS", 16, 2, 16)?;
     let check = args[0].starts_with("check");
     let preview = args[0] == "preview";
     let writable = depot.is_none() && !check && !preview;
@@ -220,7 +219,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     };
     let reader = {
         let _guard = rt.enter();
-        Reader::new(mode, cap, transfers, bypass)
+        Reader::new(mode, cap, transfers)
     };
     let status = session.status.clone();
     let catalog = events.map(|_| games.clone());

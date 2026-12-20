@@ -181,6 +181,13 @@ struct Root {
     prefix: String,
     loaded: parking_lot::Mutex<LoadState>,
 }
+#[derive(Default)]
+struct Preload {
+    files: Vec<std::sync::Weak<RwLock<Item>>>,
+    executables: Vec<String>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    started: Option<std::time::Instant>,
+}
 pub struct Volume {
     runtime: Handle,
     browsing: std::sync::atomic::AtomicBool,
@@ -190,6 +197,7 @@ pub struct Volume {
     overlay: Option<Overlay>,
     tree: RwLock<Tree>,
     roots: HashMap<String, Root>,
+    preloads: parking_lot::Mutex<HashMap<u32, Preload>>,
     sizes: parking_lot::Mutex<HashMap<u32, (u64, bool)>>,
     recent: parking_lot::Mutex<std::collections::VecDeque<(u32, Arc<List>)>>,
     // A GUI launch keeps this lease until the direct child exits. CLI
@@ -241,6 +249,7 @@ impl Volume {
             overlay,
             tree: RwLock::new(tree),
             roots,
+            preloads: Default::default(),
             sizes: Default::default(),
             recent: Default::default(),
             closing: Default::default(),
@@ -566,8 +575,15 @@ impl Volume {
             restricted,
             ..Default::default()
         };
+        let mut plan = Preload::default();
         for node in map.values() {
             let f = node.read();
+            if !f.modified
+                && f.asset.is_some()
+                && (1..crate::reader::LARGE_FILE).contains(&f.row.size)
+            {
+                plan.files.push(Arc::downgrade(node));
+            }
             details.size = details.size.saturating_add(f.row.size);
         }
         for exe in executables {
@@ -581,10 +597,58 @@ impl Volume {
                 }
             }
         }
+        plan.executables = details.executables.iter().map(|p| key(p)).collect();
+        self.preloads.lock().insert(app, plan);
         let mut tree = self.tree.write();
         self.sizes.lock().insert(app, (details.size, true));
         tree.extend(map);
         Ok(details)
+    }
+    pub fn preload(&self, app: u32, exe: Option<&str>) {
+        let mut plans = self.preloads.lock();
+        let Some(plan) = plans.get_mut(&app) else {
+            return;
+        };
+        if exe.is_some_and(|p| !plan.executables.contains(&key(p)))
+            || plan.task.as_ref().is_some_and(|t| !t.is_finished())
+            || plan.started.is_some_and(|t| t.elapsed().as_secs() < 10)
+        {
+            return;
+        }
+        let nodes = plan.files.clone();
+        let reader = self.reader.clone();
+        let stop = self.index_stop.subscribe();
+        let status = self.session.status.clone();
+        plan.started = Some(std::time::Instant::now());
+        plan.task = Some(self.runtime.spawn(async move {
+            let mut files: Vec<_> = nodes
+                .into_iter()
+                .filter_map(|weak| {
+                    let node = weak.upgrade()?;
+                    let f = node.read();
+                    if f.modified || f.removed {
+                        return None;
+                    }
+                    f.asset.clone()
+                })
+                .collect();
+            files.sort_unstable_by_key(|asset| {
+                let f = &asset.file;
+                let code = f.file_name.rsplit('.').next().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("exe")
+                });
+                (
+                    f.total_size > crate::reader::SMALL_FILE,
+                    !code,
+                    f.total_size,
+                )
+            });
+            let _ = crate::steam::while_signed_in(&status, async {
+                reader.warm(files, stop).await;
+                Ok(())
+            })
+            .await;
+        }));
     }
     fn ensure_loaded(&self, root: &Root) -> anyhow::Result<Arc<Details>> {
         root.loaded
@@ -776,7 +840,16 @@ impl FileSystemContext for Drive {
         if self.overlay.is_none() && access & 0x10156 != 0 {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
-        *info.as_mut() = node.read().info();
+        let f = node.read();
+        *info.as_mut() = f.info();
+        if access & 0x20 != 0
+            && f.asset.is_some()
+            && !f.modified
+            && f.row.path.to_ascii_lowercase().ends_with(".exe")
+        {
+            self.preload(f.row.app, Some(&f.row.path));
+        }
+        drop(f);
         Ok(node)
     }
     fn close(&self, _: Node) {}
@@ -1185,13 +1258,139 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live SteamFS login, downloads a sample of CS2 game chunks"]
+    fn cs2_launch_cache_probe() -> anyhow::Result<()> {
+        use crate::reader::{LARGE_FILE, MIB};
+        let rt = tokio::runtime::Runtime::new()?;
+        let session = Arc::new(rt.block_on(Session::connect(crate::steam::SignIn::Saved, None))?);
+        let make = || {
+            let _enter = rt.enter();
+            Reader::new(crate::predict::Mode::Auto, 128, 16)
+        };
+        let reader = make();
+        let title = "Counter-Strike 2";
+        let volume = Volume::library(
+            rt.handle().clone(),
+            session,
+            reader.clone(),
+            vec![(730, title.into())],
+            None,
+        );
+        volume.inspect(&folder(730, title))?;
+        let assets: Vec<_> = volume
+            .tree
+            .read()
+            .values()
+            .filter_map(|n| n.read().asset.clone())
+            .collect();
+        if std::env::var_os("STEAMFS_COMPARE_TRANSFERS").is_some() {
+            use futures::{StreamExt, stream};
+            let archive = assets
+                .iter()
+                .max_by_key(|f| f.file.total_size)
+                .context("No archive")?;
+            ensure!(archive.file.total_size >= LARGE_FILE);
+            let tiny: Vec<_> = assets
+                .iter()
+                .filter(|a| (4096..=256 * 1024).contains(&a.file.total_size))
+                .take(32)
+                .collect();
+            ensure!(tiny.len() == 32);
+            for slots in [16, 32, 64, 64, 32, 16] {
+                let r = {
+                    let _enter = rt.enter();
+                    Reader::new(crate::predict::Mode::Demand, 512, slots)
+                };
+                let mut out = vec![0; 64 * MIB];
+                let start = std::time::Instant::now();
+                let mut times = rt.block_on(async {
+                    let bulk = r.read(archive, 0, &mut out);
+                    let reads = stream::iter(&tiny)
+                        .map(|file| async {
+                            let mut buf = [0; 4096];
+                            let t = std::time::Instant::now();
+                            r.read(file, 0, &mut buf).await?;
+                            Ok::<_, anyhow::Error>(t.elapsed())
+                        })
+                        .buffer_unordered(8)
+                        .collect::<Vec<_>>();
+                    let (result, samples) = tokio::join!(biased;bulk,reads);
+                    result?;
+                    samples.into_iter().collect::<anyhow::Result<Vec<_>>>()
+                })?;
+                let seconds = start.elapsed().as_secs_f64();
+                times.sort();
+                let stats = r.snapshot();
+                println!(
+                    "{slots} slots: {seconds:.3}s, {:.1} MiB/s wire, tiny median {:?} p95 {:?}, errors {}",
+                    stats.wire as f64 / MIB as f64 / seconds,
+                    times[16],
+                    times[30],
+                    stats.errors
+                );
+            }
+        }
+        let mut files: Vec<_> = assets
+            .iter()
+            .filter(|a| (262145..=2 * MIB as u64).contains(&a.file.total_size))
+            .cloned()
+            .collect();
+        files.truncate(16);
+        ensure!(files.len() >= 4);
+        let large = assets
+            .iter()
+            .find(|f| f.file.total_size >= LARGE_FILE)
+            .context("No archive")?;
+        println!(
+            "{} files, {} eligible, {} sample files",
+            assets.len(),
+            assets
+                .iter()
+                .filter(|a| a.file.total_size < LARGE_FILE)
+                .count(),
+            files.len()
+        );
+        let cold = make();
+        let sample = |r: &Arc<Reader>| -> anyhow::Result<_> {
+            let start = std::time::Instant::now();
+            let mut data = Vec::new();
+            for (i, f) in files.iter().rev().enumerate() {
+                let mut buf = [0; 4096];
+                rt.block_on(r.read(
+                    f,
+                    (i as u64 * 104729 + 7919) % (f.file.total_size - 4096),
+                    &mut buf,
+                ))?;
+                data.push(buf);
+            }
+            println!("Sample {:?} {}", start.elapsed(), r.stats());
+            Ok(data)
+        };
+        let expected = sample(&cold)?;
+        rt.block_on(reader.warm(files.clone(), volume.index_stop.subscribe()));
+        let before = reader.snapshot();
+        assert_eq!(expected, sample(&reader)?);
+        assert_eq!(reader.snapshot().misses, before.misses);
+        let mut buf = [0; 4096];
+        for i in 1..=2 {
+            let start = std::time::Instant::now();
+            rt.block_on(reader.read(large, 1024, &mut buf))?;
+            println!("Archive read {i} {:?}", start.elapsed());
+            let after = reader.snapshot();
+            assert_eq!(after.bytes, before.bytes);
+            assert_eq!(after.misses, before.misses + i);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a saved SteamFS login and CS2 access"]
     fn inspect_cs2_without_game_downloads() -> anyhow::Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
         let session = Arc::new(rt.block_on(Session::connect(crate::steam::SignIn::Saved, None))?);
         let reader = {
             let _enter = rt.enter();
-            Reader::new(crate::predict::Mode::NextChunk, 32, 8, false)
+            Reader::new(crate::predict::Mode::NextChunk, 32, 8)
         };
         let title = "Counter-Strike 2";
         let dir = folder(730, title);
