@@ -780,12 +780,6 @@ impl Desktop {
                     ui.horizontal(|ui| {
                         ui.image((self.logo.id(), vec2(48., 48.)));
                         ui.label(title("SteamFS", 27.).color(Color32::WHITE));
-                        ui.label(
-                            RichText::new("   PREVIEW   ")
-                                .size(11.)
-                                .color(CYAN)
-                                .background_color(LINE),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let status = match self.phase {
                                 Phase::Idle => "Not mounted",
