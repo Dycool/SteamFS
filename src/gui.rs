@@ -24,6 +24,8 @@ pub enum Event {
     Code(qrcode::QrCode),
     Authenticated(Box<crate::Connection>),
     Renew,
+    ClosingSteam,
+    UnmountBlocked(String),
     SessionEnded(steam::SessionEnd),
     Preparing(usize, usize),
     Mounted(Vec<(u32, String)>, std::sync::Weak<crate::volume::Volume>),
@@ -282,12 +284,6 @@ impl Desktop {
         });
     }
     fn cancel(&mut self) {
-        if self.phase == Phase::Mounted && self.all_games && crate::volume::acf::steam_running() {
-            self.confirm = false;
-            self.quit = false;
-            self.error = "Exit Steam before unmounting All games to restore local installs.".into();
-            return;
-        }
         self.stop.store(true, Ordering::Relaxed);
         self.qr = None;
         self.phase = Phase::Stopping;
@@ -296,6 +292,15 @@ impl Desktop {
     fn poll(&mut self, ctx: &Context) {
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
+                Ok(Event::ClosingSteam) => self.preparing = "Waiting for Steam to exit…".into(),
+                Ok(Event::UnmountBlocked(reason)) => {
+                    self.phase = Phase::Mounted;
+                    self.quit = false;
+                    self.confirm = false;
+                    self.preparing.clear();
+                    self.error = reason;
+                    self.show(ctx);
+                }
                 Ok(Event::Renew) => self.renew = true,
                 Ok(Event::SessionEnded(reason)) => {
                     self.renew = reason == steam::SessionEnd::SignedOut;
@@ -320,6 +325,7 @@ impl Desktop {
                     self.preparing = format!("Preparing {done}/{total}")
                 }
                 Ok(Event::Mounted(games, view)) => {
+                    self.preparing.clear();
                     self.games = games.len();
                     self.library = Library::new(self.drive, games, view);
                     if self.phase != Phase::Stopping {
@@ -438,12 +444,12 @@ impl Desktop {
             ui.label(title("Virtual drive", 18.));
             ui.horizontal(|ui|{
                 ui.selectable_value(&mut self.all_games,false,"Not installed").on_hover_text("Only games not installed on another Steam drive");
-                if ui.selectable_value(&mut self.all_games,true,"All games").on_hover_text("Exit Steam before mounting or unmounting. Selecting this disables Start with Windows.").changed() && let Some(t)=&self.tray && t.startup.is_checked(){
+                if ui.selectable_value(&mut self.all_games,true,"All games").on_hover_text("SteamFS restarts Steam when needed. Selecting this disables Start with Windows.").changed() && let Some(t)=&self.tray && t.startup.is_checked(){
                     t.startup.set_checked(false);
                     if let Err(e)=t.setting(Action::Startup){self.all_games=false;self.error=e.to_string();}
                 }
             });
-            if idle && self.all_games { ui.label(hint("Exit Steam before mounting or unmounting.")); }
+            if idle && self.all_games { ui.label(hint("Close games first. Steam may restart.")); }
             ui.label(hint(format!("{}:   ·   {}   ·   {} transfers",self.drive,memory(self.cap),self.transfers)));
         });
         if let Some((bytes, ready, total)) = self.library.usage() {
@@ -975,6 +981,9 @@ impl Desktop {
                                 }
                                 Phase::Mounting => "Connecting…",
                                 Phase::Mounted => "Mounted",
+                                Phase::Stopping if !self.preparing.is_empty() => {
+                                    self.preparing.as_str()
+                                }
                                 Phase::Stopping => "Stopping…",
                             };
                             let tone = if self.phase == Phase::Mounted {
@@ -1098,7 +1107,7 @@ impl Desktop {
                 ui.label(if self.forget {
                     "This removes the local SteamFS sign-in. Your game writes stay on disk."
                 } else {
-                    if self.all_games {"Exit Steam and close games before restoring local libraries."}else{"Close games and files on the drive first. Unmounting clears the RAM window."}
+                    if self.all_games {"Close games first. SteamFS will restart Steam if needed to restore local libraries."}else{"Close games and files on the drive first. Unmounting clears the RAM window."}
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -1137,6 +1146,22 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocked_shutdown_keeps_the_drive_and_cancels_quit() {
+        let ctx = Context::default();
+        let mut d = Desktop::new(&ctx);
+        d.phase = Phase::Stopping;
+        d.quit = true;
+        let (tx, rx) = mpsc::channel();
+        d.rx = Some(rx);
+        tx.send(Event::ClosingSteam).unwrap();
+        tx.send(Event::UnmountBlocked("Steam is still open".into()))
+            .unwrap();
+        d.poll(&ctx);
+        assert!(d.phase == Phase::Mounted && !d.quit && !d.exiting);
+        assert!(d.preparing.is_empty() && d.rx.is_some());
+        assert_eq!(d.error, "Steam is still open");
+    }
     #[test]
     fn renew_login_without_fallback() {
         let ctx = Context::default();

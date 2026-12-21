@@ -297,12 +297,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         && libraries
             .as_ref()
             .is_some_and(|l| l.registered && !l.installed.is_empty());
-    if prefer {
-        ensure!(
-            !volume::acf::steam_running(),
-            "Exit Steam before mounting All games, or choose Not installed."
-        );
-    }
+
     let count = games.len();
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -425,15 +420,19 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         }
         bail!(reason.message());
     }
+    let mut pause = None;
     let guards = if prefer {
         let info = libraries.as_ref().context("Missing Steam library info")?;
+        let ready = fs.ready_ids();
+        if !info.installed.is_disjoint(&ready) {
+            pause = lifecycle::SteamPause::begin(events)?;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let handles = info.hold(&ready)?;
         ensure!(
-            !volume::acf::steam_running(),
-            "Steam opened during preparation. Exit Steam and retry."
-        );
-        let handles = info.hold(&fs.ready_ids())?;
-        ensure!(
-            !volume::acf::steam_running(),
+            handles.is_empty() || !volume::acf::steam_running(),
             "Steam opened during preparation. Exit Steam and retry."
         );
         println!("Reserved {} local manifests until unmount", handles.len());
@@ -444,6 +443,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     host.mount(drive.clone())?;
     host.start_with_threads(32)?;
 
+    drop(pause.take());
     println!("Mounted {drive}. Close games and press Ctrl+C to stop.");
     let result = (|| -> Result<()> {
         fs::write(&flag, b"running")?;
@@ -463,7 +463,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         }
         let mut games = lifecycle::Games::default();
         let mut ended = false;
-        while !stop.load(Ordering::Relaxed) {
+        loop {
             if let Some(reason) = *status.borrow() {
                 if !ended {
                     ended = true;
@@ -489,9 +489,23 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
             {
                 break;
             }
-            if fs::read(&flag).is_ok_and(|s| s == b"stop")
+            if (stop.load(Ordering::Relaxed) || fs::read(&flag).is_ok_and(|s| s == b"stop"))
                 && let Ok(mut state) = closing.try_lock()
             {
+                if !guards.is_empty() {
+                    match lifecycle::SteamPause::begin(events) {
+                        Ok(guard) => pause = guard,
+                        Err(e) => {
+                            stop.store(false, Ordering::Relaxed);
+                            let _ = fs::write(&flag, b"running");
+                            eprintln!("Drive remains mounted: {e}");
+                            if let Some(tx) = events {
+                                let _ = tx.send(gui::Event::UnmountBlocked(e.to_string()));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 *state = true;
                 break;
             }
@@ -510,6 +524,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     host.unmount();
     drop(host);
     drop(guards);
+    drop(pause);
     let _ = fs::remove_file(flag);
     println!("Unmounted. {}", reader.stats());
     result
