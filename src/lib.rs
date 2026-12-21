@@ -29,11 +29,11 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
     );
     Ok(value)
 }
-const USAGE: &str = "SteamFS.exe [--tray | --mount-manager] | login | logout | unmount S: | audit S: [app IDs...] | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nAppend --mount-manager to mount through Windows Mount Manager (requires administrator rights).\nUse check-game or check for a read-only smoke test. Use --license for the license.";
+const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | audit S: [app IDs...] | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
 
 pub fn start() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.is_empty() || args == ["--tray"] || args == ["--mount-manager"] {
+    if args.is_empty() || args == ["--tray"] {
         return gui::run(args == ["--tray"]);
     }
     // Preserve redirected streams. A Windows GUI executable otherwise starts
@@ -86,10 +86,6 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     let connected = control.as_mut().and_then(|c| c.connection.take());
     let events = control.as_ref().map(|c| &c.events);
     let stop = control.as_ref().map(|c| c.stop.clone()).unwrap_or_default();
-    let use_manager = args.last().is_some_and(|s| s == "--mount-manager");
-    if use_manager {
-        args.pop();
-    }
     let qr = args.last().is_some_and(|s| s == "--qr");
     if qr {
         args.pop();
@@ -368,7 +364,10 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         }
     }
     let mut params = VolumeParams::new();
+    // Win32 can resolve a per-user drive to a UNC path without elevation.
+    // WinFsp handles this prefix locally, with no SMB share or server.
     params
+        .prefix(lifecycle::volume_prefix(&drive))
         .filesystem_name("SteamFS")
         .sector_size(512)
         .sectors_per_allocation_unit(8)
@@ -444,15 +443,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     } else {
         Vec::new()
     };
-    // Win32 GetFinalPathNameByHandle needs a Mount Manager drive. Keep
-    // machine-wide mounts opt-in; never elevate or change WinFsp settings.
-    if use_manager {
-        host.mount(format!(r"\\.\{drive}")).context(
-            "Windows Mount Manager failed. Run as administrator or omit --mount-manager.",
-        )?;
-    } else {
-        host.mount(drive.clone())?;
-    }
+    host.mount(drive.clone())?;
     host.start_with_threads(32)?;
 
     drop(pause.take());

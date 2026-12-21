@@ -268,14 +268,11 @@ impl Desktop {
             priorities: self.priorities,
             connection: self.connection.take(),
         };
-        let mut args = if sign_in {
+        let args = if sign_in {
             vec!["login".into()]
         } else {
             vec!["library".into(), format!("{}:", self.drive)]
         };
-        if !sign_in && std::env::args().nth(1).as_deref() == Some("--mount-manager") {
-            args.push("--mount-manager".into());
-        }
         self.stats = Stats::default();
         self.speed.clear();
         self.uptime = Duration::ZERO;

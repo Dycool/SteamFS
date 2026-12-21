@@ -73,6 +73,25 @@ impl Drop for SteamPause {
         }
     }
 }
+pub fn volume_prefix(drive: &str) -> String {
+    format!(r"\localhost\SteamFS-{}", &drive[..1])
+}
+
+fn on_drive(path: &str, root: &str, unc: &str) -> bool {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if path
+        .get(..2)
+        .is_some_and(|d| d.eq_ignore_ascii_case(&root[..2]))
+    {
+        return true;
+    }
+    let network = path.strip_prefix(r"\").or_else(|| path.strip_prefix("UNC"));
+    network.is_some_and(|s| {
+        s.get(..unc.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(unc))
+    })
+}
+
 #[derive(Default)]
 pub struct Games {
     running: bool,
@@ -100,15 +119,12 @@ impl Games {
         if system.processes().is_empty() {
             return;
         }
+        let unc = format!("{}\\", volume_prefix(root));
         let active = system
             .processes()
             .values()
             .filter_map(|p| p.exe())
-            .any(|path| {
-                path.to_string_lossy()
-                    .get(..2)
-                    .is_some_and(|d| d.eq_ignore_ascii_case(&root[..2]))
-            });
+            .any(|path| on_drive(&path.to_string_lossy(), root, &unc));
         if self.observe(active) {
             fs.game_exit();
         }
@@ -121,6 +137,26 @@ impl Games {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_paths_use_drive_or_local_unc() {
+        let root = "S:\\";
+        let unc = format!("{}\\", volume_prefix(root));
+        for path in [
+            r"s:\game.exe",
+            r"\\?\S:\game.exe",
+            r"\\localhost\SteamFS-S\game.exe",
+            r"\\?\UNC\LOCALHOST\STEAMFS-S\game.exe",
+        ] {
+            assert!(on_drive(path, root, &unc));
+        }
+        for path in [
+            r"C:\game.exe",
+            r"\\localhost\SteamFS-SS\game.exe",
+            r"\\localhost\SteamFS-T\game.exe",
+        ] {
+            assert!(!on_drive(path, root, &unc));
+        }
+    }
     #[test]
     fn launcher_handoff_does_not_clear_cache() {
         let mut g = Games::default();
