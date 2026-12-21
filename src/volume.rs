@@ -579,6 +579,16 @@ impl Volume {
                 && name(&path).to_ascii_lowercase().starts_with("appmanifest_")
                 && path.to_ascii_lowercase().ends_with(".acf")
             {
+                if let Some(app) = name(&path)
+                    .to_ascii_lowercase()
+                    .strip_prefix("appmanifest_")
+                    .and_then(|s| s.strip_suffix(".acf"))
+                    .and_then(|id| id.parse::<u32>().ok())
+                    && !self.local_records.contains_key(&app)
+                    && let Some(kv) = acf::saved_config(db, &row)
+                {
+                    self.session.restore_dlc(app, &kv);
+                }
                 self.saved_records.insert(key(&path), row);
                 continue;
             }

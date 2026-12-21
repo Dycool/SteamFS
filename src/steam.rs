@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream};
 use std::{
+    collections::HashSet,
     fs,
     io::{IsTerminal, Write},
     path::PathBuf,
@@ -152,10 +153,14 @@ pub(crate) async fn while_signed_in<T>(
 struct Job {
     id: u32,
     gid: u64,
-    base: bool,
+    selected: bool,
+    dlc: u32,
+    eligible: bool,
+    default_selected: bool,
     size: u64,
 }
 pub struct InstallRecord {
+    pub disabled: Vec<u32>,
     pub language: String,
     pub build: u64,
     pub dir: String,
@@ -163,6 +168,7 @@ pub struct InstallRecord {
 }
 #[derive(Clone)]
 struct Plan {
+    disabled: Vec<u32>,
     language: String,
     music: bool,
     tool: bool,
@@ -172,7 +178,15 @@ struct Plan {
     executables: Vec<String>,
 }
 impl Plan {
-    fn parse(appinfo: &KeyValue) -> Self {
+    fn set_disabled(&mut self, ids: Vec<u32>) {
+        self.disabled = ids;
+        for job in &mut self.jobs {
+            if job.dlc != 0 {
+                job.selected = job.default_selected && !self.disabled.contains(&job.dlc);
+            }
+        }
+    }
+    fn parse(appinfo: &KeyValue, owned: &HashSet<u32>) -> Self {
         let depots = &appinfo["depots"];
         let executables = appinfo["config"]["launch"]
             .children()
@@ -200,10 +214,15 @@ impl Plan {
                 .as_u64()
                 .filter(|g| *g != 0)
             {
+                let dlc = entry["dlcappid"].as_u32().unwrap_or_default();
+                let eligible = dlc == 0 || owned.contains(&dlc);
                 jobs.push(Job {
                     id,
                     gid,
-                    base: base(entry),
+                    selected: eligible && compatible(entry),
+                    default_selected: eligible && compatible(entry),
+                    dlc,
+                    eligible,
                     size: entry["manifests"]["public"]["size"]
                         .as_u64()
                         .unwrap_or_default(),
@@ -216,6 +235,7 @@ impl Plan {
             .unwrap_or_default()
             .to_owned();
         Self {
+            disabled: Vec::new(),
             language: "english".to_owned(),
             tool: appinfo["common"]["type"]
                 .as_str()
@@ -271,6 +291,7 @@ impl Access {
     }
 }
 pub struct Session {
+    grants: tokio::sync::OnceCell<HashSet<u32>>,
     packages: Packages,
     plans: parking_lot::RwLock<std::collections::HashMap<u32, Arc<Plan>>>,
     servers: tokio::sync::OnceCell<Vec<Server>>,
@@ -375,6 +396,7 @@ impl Session {
         let cdn = CdnClient::with_http_client(http);
         Ok(Self {
             packages,
+            grants: Default::default(),
             plans: Default::default(),
             servers: Default::default(),
             cdn,
@@ -382,6 +404,35 @@ impl Session {
             profile: id.to_string(),
             status,
         })
+    }
+
+    async fn grants(&self) -> &HashSet<u32> {
+        self.grants
+            .get_or_init(|| async {
+                let packages = self.packages.read().clone();
+                let mut ids = HashSet::new();
+                let batches = stream::iter(
+                    packages.chunks(100).map(<[_]>::to_vec).collect::<Vec<_>>(),
+                )
+                .map(|batch| async move { self.client.pics_get_product_info(&[], &batch).await })
+                .buffered(4);
+                tokio::pin!(batches);
+                while let Some(result) = batches.next().await {
+                    if let Ok(info) = result {
+                        for package in info.packages.values() {
+                            ids.extend(
+                                package.key_values["appids"]
+                                    .children()
+                                    .iter()
+                                    .filter_map(|v| v.as_u32())
+                                    .filter(|id| *id != 0),
+                            );
+                        }
+                    }
+                }
+                ids
+            })
+            .await
     }
 
     pub async fn games(&self) -> Result<Vec<(u32, String)>> {
@@ -408,28 +459,11 @@ impl Session {
             .collect();
         // OwnedGames excludes some software and music. Resolve additional
         // standalone titles from this session's package grants, never DLC.
-        let packages = self.packages.read().clone();
         let extra = async {
-            let known: std::collections::HashSet<_> = games.iter().map(|g| g.0).collect();
-            let mut ids = std::collections::BTreeSet::new();
-            let batches = stream::iter(packages.chunks(100))
-                .map(|batch| self.client.pics_get_product_info(&[], batch))
-                .buffered(4);
-            tokio::pin!(batches);
-            while let Some(result) = batches.next().await {
-                if let Ok(info) = result {
-                    for package in info.packages.values() {
-                        ids.extend(
-                            package.key_values["appids"]
-                                .children()
-                                .iter()
-                                .filter_map(|v| v.as_u32())
-                                .filter(|id| *id > 0 && !known.contains(id)),
-                        );
-                    }
-                }
-            }
-            let ids: Vec<_> = ids.into_iter().collect();
+            let known: HashSet<_> = games.iter().map(|g| g.0).collect();
+            let owned = self.grants().await;
+            let mut ids: Vec<_> = owned.difference(&known).copied().collect();
+            ids.sort_unstable();
             let batches = stream::iter(ids.chunks(64))
                 .map(|batch| self.products(batch))
                 .buffered(4);
@@ -451,8 +485,8 @@ impl Session {
                         let Some(name) = common["name"].as_str().filter(|v| !v.is_empty()) else {
                             continue;
                         };
-                        let plan = Plan::parse(&app.key_values);
-                        if !plan.jobs.iter().any(|j| j.base)
+                        let plan = Plan::parse(&app.key_values, owned);
+                        if !plan.jobs.iter().any(|j| j.selected)
                             || (kind == "tool" && plan.executables.is_empty())
                         {
                             continue;
@@ -466,15 +500,24 @@ impl Session {
         let _ = tokio::time::timeout(Duration::from_secs(12), extra).await;
         Ok(games)
     }
-    // Steam's installed set can include localized depots or owned DLC. Select
-    // only public manifests on this build. Normal CDN authorization still applies.
+    pub fn restore_dlc(&self, app: u32, kv: &KeyValue) {
+        if kv["appid"].as_u32() == Some(app)
+            && let Some(plan) = self.plans.write().get_mut(&app)
+        {
+            Arc::make_mut(plan).set_disabled(disabled_dlc(kv));
+        }
+    }
     pub fn select_installed(&self, app: u32, kv: &KeyValue) -> bool {
         let mut plans = self.plans.write();
         let Some(plan) = plans.get_mut(&app) else {
             return false;
         };
+        if kv["appid"].as_u32() != Some(app) {
+            return false;
+        }
+        let plan = Arc::make_mut(plan);
+        plan.set_disabled(disabled_dlc(kv));
         if plan.build == 0
-            || kv["appid"].as_u32() != Some(app)
             || kv["StateFlags"].as_u32() != Some(4)
             || kv["buildid"].as_u64() != Some(plan.build)
             || kv["installdir"].as_str() != Some(plan.install.as_str())
@@ -489,7 +532,6 @@ impl Session {
         {
             return false;
         }
-        let plan = Arc::make_mut(plan);
         if let Some(lang) = kv["UserConfig"]["language"].as_str().filter(|l| {
             !l.is_empty()
                 && l.len() < 64
@@ -499,7 +541,10 @@ impl Session {
             plan.language = lang.to_owned();
         }
         for job in &mut plan.jobs {
-            job.base = selected(job);
+            job.selected = (selected(job)
+                || (job.dlc != 0 && job.default_selected && plan.language == "english"))
+                && job.eligible
+                && !plan.disabled.contains(&job.dlc);
         }
         true
     }
@@ -540,8 +585,9 @@ impl Session {
             return Ok(());
         }
         let info = self.products(&ids).await?;
+        let owned = self.grants().await;
         for (id, app) in info.apps {
-            let plan = Arc::new(Plan::parse(&app.key_values));
+            let plan = Arc::new(Plan::parse(&app.key_values, owned));
             self.plans.write().entry(id).or_insert(plan);
         }
         Ok(())
@@ -552,13 +598,14 @@ impl Session {
         let depots: Vec<_> = p
             .jobs
             .iter()
-            .filter(|j| j.base)
+            .filter(|j| j.selected)
             .map(|j| (j.id, j.gid, j.size))
             .collect();
         if p.build == 0 || depots.is_empty() || (!p.music && p.executables.is_empty()) {
             return None;
         }
         Some(InstallRecord {
+            disabled: p.disabled.clone(),
             language: p.language.clone(),
             build: p.build,
             dir: p.install.clone(),
@@ -572,7 +619,7 @@ impl Session {
         self.plans.read().get(&app).map(|p| {
             p.jobs
                 .iter()
-                .filter(|j| j.base)
+                .filter(|j| j.selected)
                 .map(|j| (j.id, j.gid))
                 .collect()
         })
@@ -581,7 +628,7 @@ impl Session {
         self.plans.read().get(&app).map(|p| {
             p.jobs
                 .iter()
-                .filter(|j| j.base)
+                .filter(|j| j.selected)
                 .fold(0u64, |sum, j| sum.saturating_add(j.size))
         })
     }
@@ -609,7 +656,7 @@ impl Session {
         let jobs: Vec<_> = plan
             .jobs
             .iter()
-            .filter(|j| only.map_or(j.base, |id| j.id == id))
+            .filter(|j| only.map_or(j.selected, |id| j.id == id))
             .map(|j| (j.id, j.gid))
             .collect();
         let mut servers = servers.clone();
@@ -676,7 +723,21 @@ impl Drop for Session {
     }
 }
 
-fn base(d: &KeyValue) -> bool {
+pub(crate) fn disabled_dlc(kv: &KeyValue) -> Vec<u32> {
+    let mut ids: Vec<_> = kv["UserConfig"]["DisabledDLC"]
+        .as_str()
+        .or_else(|| kv["MountedConfig"]["DisabledDLC"].as_str())
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .filter(|id| *id != 0)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn compatible(d: &KeyValue) -> bool {
     let c = &d["config"];
     let os = c["oslist"].as_str().unwrap_or("");
     (os.is_empty()
@@ -686,7 +747,6 @@ fn base(d: &KeyValue) -> bool {
         && matches!(c["osarch"].as_str(), None | Some("" | "64"))
         && matches!(c["language"].as_str(), None | Some("" | "english"))
         && !c["lowviolence"].as_bool().unwrap_or(false)
-        && d["dlcappid"].as_u32().unwrap_or_default() == 0
         && d["depotfromapp"].as_u32().unwrap_or_default() == 0
 }
 pub struct Depot {
@@ -855,6 +915,63 @@ impl Depot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn licensed_windows_dlc_only() {
+        let kv = KeyValue::parse_text(r#""appinfo" { "depots" {
+            "1" { "manifests" { "public" { "gid" "10" } } }
+            "2" { "dlcappid" "42" "manifests" { "public" { "gid" "20" } } }
+            "3" { "dlcappid" "43" "manifests" { "public" { "gid" "30" } } }
+            "4" { "dlcappid" "42" "config" { "oslist" "linux" } "manifests" { "public" { "gid" "40" } } }
+        } }"#).unwrap();
+        let mut p = Plan::parse(&kv, &HashSet::from([42]));
+        p.set_disabled(vec![42]);
+        assert_eq!(p.jobs.iter().filter(|j| j.selected).count(), 1);
+        p.set_disabled(vec![]);
+        assert_eq!(
+            p.jobs
+                .iter()
+                .filter(|j| j.selected)
+                .map(|j| j.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+    #[tokio::test]
+    #[ignore = "requires a saved login and Steam metadata access"]
+    async fn licensed_depot_catalog() -> Result<()> {
+        let session = Session::connect(SignIn::Saved, None).await?;
+        let games = session.games().await?;
+        let ids = games.iter().map(|g| g.0).collect::<Vec<_>>();
+        stream::iter(ids.chunks(64))
+            .for_each_concurrent(4, |batch| async {
+                let _ = session.prime(batch).await;
+            })
+            .await;
+        let owned = session.grants().await;
+        let selected = {
+            let plans = session.plans.read();
+            plans
+                .iter()
+                .filter_map(|(&id, p)| {
+                    let n = p.jobs.iter().filter(|j| j.selected && j.dlc != 0).count();
+                    assert!(
+                        p.jobs
+                            .iter()
+                            .all(|j| !j.selected || j.dlc == 0 || owned.contains(&j.dlc))
+                    );
+                    (n > 0).then_some((id, n))
+                })
+                .collect::<Vec<_>>()
+        };
+        println!(
+            "DLC stats: {} grants, {} parents, {} depots",
+            owned.len(),
+            selected.len(),
+            selected.iter().map(|p| p.1).sum::<usize>()
+        );
+        ensure!(!owned.is_empty(), "No package grants returned");
+        Ok(())
+    }
     #[test]
     fn steam_logoff_packet_requests_fresh_login() {
         use steamwire::{Event, Packet, ProtoMsg, protos::steam::CMsgClientLoggedOff};

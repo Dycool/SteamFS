@@ -268,11 +268,14 @@ impl Desktop {
             priorities: self.priorities,
             connection: self.connection.take(),
         };
-        let args = if sign_in {
+        let mut args = if sign_in {
             vec!["login".into()]
         } else {
             vec!["library".into(), format!("{}:", self.drive)]
         };
+        if !sign_in && std::env::args().nth(1).as_deref() == Some("--mount-manager") {
+            args.push("--mount-manager".into());
+        }
         self.stats = Stats::default();
         self.speed.clear();
         self.uptime = Duration::ZERO;
@@ -534,25 +537,27 @@ impl Desktop {
             ui.set_width(ui.available_width());
             ui.label(title("Windows", 18.));
             if let Some(t) = &self.tray {
-                for (item, label, action) in [
-                    (&t.startup, "Start with Windows", Action::Startup),
-                    (&t.close_to_tray, "Close to tray", Action::CloseToTray),
-                ] {
-                    let mut enabled = item.is_checked();
-                    if ui
-                        .add_enabled(
-                            !self.all_games || !matches!(action, Action::Startup),
-                            Checkbox::new(&mut enabled, label),
-                        )
-                        .changed()
-                    {
-                        item.set_checked(enabled);
-                        if let Err(e) = t.setting(action) {
-                            self.error = e.to_string();
-                        }
+                let mut startup = t.startup.is_checked();
+                if ui
+                    .add_enabled(
+                        !self.all_games,
+                        Checkbox::new(&mut startup, "Start with Windows"),
+                    )
+                    .changed()
+                {
+                    t.startup.set_checked(startup);
+                    if let Err(e) = t.setting(Action::Startup) {
+                        self.error = e.to_string();
                     }
                 }
-                ui.label(hint(if t.close_to_tray.is_checked() {
+                let mut close = t.close_to_tray.get();
+                if ui.checkbox(&mut close, "Close to tray").changed() {
+                    t.close_to_tray.set(close);
+                    if let Err(e) = t.setting(Action::CloseToTray) {
+                        self.error = e.to_string();
+                    }
+                }
+                ui.label(hint(if t.close_to_tray.get() {
                     "Minimize to the taskbar. Close to hide SteamFS in the tray."
                 } else {
                     "Minimize to the taskbar. Close to quit SteamFS."
@@ -1228,7 +1233,7 @@ mod tests {
         let instance = tray::Instance::acquire(dir.path(), false).unwrap().unwrap();
         let mut d = Desktop::new(&ctx);
         let mut tray = Tray::new(&ctx, instance).unwrap();
-        tray.close_to_tray.set_checked(true);
+        tray.close_to_tray.set(true);
         tray.sync_icon().unwrap();
         assert!(tray.enabled());
         d.tray = Some(tray);
@@ -1260,7 +1265,7 @@ mod tests {
         assert!(d.hidden && !d.stop.load(Ordering::Relaxed));
         d.action(&ctx, Action::Show);
         assert!(!d.hidden && d.phase == Phase::Mounted);
-        d.tray.as_ref().unwrap().close_to_tray.set_checked(false);
+        d.tray.as_ref().unwrap().close_to_tray.set(false);
         let close = || {
             let mut input = RawInput::default();
             input

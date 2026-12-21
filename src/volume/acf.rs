@@ -220,35 +220,47 @@ fn encode(
     for &(id, gid, bytes) in &record.depots {
         data.push_str(&format!("        \"{id}\"\n        {{\n            \"manifest\" \"{gid}\"\n            \"size\" \"{bytes}\"\n        }}\n"));
     }
-    data.push_str(&format!("    }}\n    \"UserConfig\"\n    {{\n        \"language\" \"{0}\"\n    }}\n    \"MountedConfig\"\n    {{\n        \"language\" \"{0}\"\n    }}\n}}\n",record.language));
+    data.push_str("    }\n");
+    for section in ["UserConfig", "MountedConfig"] {
+        data.push_str(&format!(
+            "    \"{section}\"\n    {{\n        \"language\" \"{}\"\n",
+            record.language
+        ));
+        if !record.disabled.is_empty() {
+            let ids = record
+                .disabled
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            data.push_str(&format!("        \"DisabledDLC\" \"{ids}\"\n"));
+        }
+        data.push_str("    }\n");
+    }
+    data.push_str("}\n");
     Some(data.into_bytes())
 }
-fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &InstallRecord) -> bool {
+pub(super) fn saved_config(db: &crate::overlay::Overlay, row: &Row) -> Option<KeyValue> {
     if row.kind != 0 || row.size > 1024 * 1024 {
-        return false;
+        return None;
     }
-    let Ok(ranges) = db.ranges(row, 0, row.size) else {
-        return false;
-    };
     let mut bytes = vec![0; row.size as usize];
-    for (offset, block) in ranges {
-        let Some(dst) = bytes
-            .get_mut(offset as usize..)
-            .and_then(|b| b.get_mut(..block.len()))
-        else {
-            return false;
-        };
-        dst.copy_from_slice(&block);
+    for (offset, block) in db.ranges(row, 0, row.size).ok()? {
+        bytes
+            .get_mut(offset as usize..)?
+            .get_mut(..block.len())?
+            .copy_from_slice(&block);
     }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    let Ok(kv) = KeyValue::parse_text(text) else {
+    KeyValue::parse_text(std::str::from_utf8(&bytes).ok()?).ok()
+}
+fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &InstallRecord) -> bool {
+    let Some(kv) = saved_config(db, row) else {
         return false;
     };
     kv["appid"].as_u32() == Some(app)
         && kv["buildid"].as_u64() == Some(record.build)
         && kv["installdir"].as_str() == Some(record.dir.as_str())
+        && crate::steam::disabled_dlc(&kv) == record.disabled
         && kv["UserConfig"]["language"].as_str() == Some(record.language.as_str())
         && kv["InstalledDepots"].children().len() == record.depots.len()
         && record.depots.iter().all(|&(id, gid, _)| {
@@ -269,7 +281,8 @@ impl Volume {
                 kv["InstalledDepots"][id.to_string().as_str()]["manifest"].as_u64() == Some(*gid)
             })
             .collect();
-        matches_local(&kv, app, &record, &version).then_some(version)
+        (version.len() == record.depots.len() && matches_local(&kv, app, &record, &version))
+            .then_some(version)
     }
     pub(crate) fn ready_ids(&self) -> HashSet<u32> {
         let tree = self.tree.read();
@@ -408,6 +421,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = crate::overlay::Overlay::open(dir.path())?;
         let mut record = InstallRecord {
+            disabled: vec![42, 99],
             language: "english".into(),
             build: 99,
             dir: "Sample".into(),
@@ -449,6 +463,7 @@ mod tests {
     fn local_depot_evidence_requires_same_build_and_exact_manifests() {
         let kv=KeyValue::parse_text(r#""AppState" { "appid" "7" "StateFlags" "4" "buildid" "8" "installdir" "Test" "InstalledDepots" { "9" { "manifest" "10" } } }"#).unwrap();
         let mut r = InstallRecord {
+            disabled: vec![42, 99],
             language: "english".into(),
             build: 8,
             dir: "Test".into(),
@@ -463,6 +478,7 @@ mod tests {
     #[test]
     fn complete_depot_set_only() {
         let record = InstallRecord {
+            disabled: vec![42, 99],
             language: "portuguese".into(),
             build: 99,
             dir: "Sample Game".into(),
@@ -483,6 +499,8 @@ mod tests {
             kv["InstalledDepots"]["5"]["manifest"].as_u64(),
             Some(u64::MAX)
         );
+        assert_eq!(crate::steam::disabled_dlc(&kv), vec![42, 99]);
+        assert_eq!(kv["MountedConfig"]["DisabledDLC"].as_str(), Some("42,99"));
         assert_eq!(kv["UserConfig"]["language"].as_str(), Some("portuguese"));
         assert_eq!(kv["installdir"].as_str(), Some("Sample Game"));
         assert_eq!(kv["buildid"].as_u64(), Some(99));

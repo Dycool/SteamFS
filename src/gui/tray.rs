@@ -216,7 +216,6 @@ impl Action {
             "drive" => Self::Drive,
             "library" => Self::Library,
             "startup" => Self::Startup,
-            "close_to_tray" => Self::CloseToTray,
             "exit" => Self::Exit,
             _ => return None,
         })
@@ -227,7 +226,7 @@ pub struct Tray {
     icon: Option<TrayIcon>,
     menu: Menu,
     actions: mpsc::Receiver<Action>,
-    pub close_to_tray: CheckMenuItem,
+    pub close_to_tray: std::cell::Cell<bool>,
     pub startup: CheckMenuItem,
     sign: MenuItem,
     mount: MenuItem,
@@ -253,13 +252,7 @@ impl Tray {
             starts_with_windows(),
             None,
         );
-        let close_to_tray = CheckMenuItem::with_id(
-            "close_to_tray",
-            "Close to tray",
-            true,
-            close_to_tray_setting(),
-            None,
-        );
+        let close_to_tray = std::cell::Cell::new(close_to_tray_setting());
         let exit = MenuItem::with_id("exit", "Quit SteamFS", true, None);
         let summary = MenuItem::new("SteamFS", false, None);
         let menu = Menu::with_items(&[
@@ -274,12 +267,11 @@ impl Tray {
             &unmount,
             &PredefinedMenuItem::separator(),
             &startup,
-            &close_to_tray,
             &PredefinedMenuItem::separator(),
             &exit,
         ])?;
         let icon = close_to_tray
-            .is_checked()
+            .get()
             .then(|| Self::make_icon(&menu))
             .transpose()?;
         let (tx, actions) = mpsc::channel();
@@ -333,13 +325,13 @@ impl Tray {
         self.icon.is_some()
     }
     pub fn sync_icon(&mut self) -> Result<()> {
-        if self.close_to_tray.is_checked() != self.enabled() {
+        if self.close_to_tray.get() != self.enabled() {
             self.previous.clear();
-            if self.close_to_tray.is_checked() {
+            if self.close_to_tray.get() {
                 match Self::make_icon(&self.menu) {
                     Ok(icon) => self.icon = Some(icon),
                     Err(e) => {
-                        self.close_to_tray.set_checked(false);
+                        self.close_to_tray.set(false);
                         self.setting(Action::CloseToTray)?;
                         return Err(e);
                     }
@@ -364,12 +356,9 @@ impl Tray {
                 let result = RegKey::predef(HKEY_CURRENT_USER)
                     .create_subkey_with_flags(PREFS, KEY_SET_VALUE)
                     .and_then(|(key, _)| {
-                        key.set_value(
-                            "MinimizeToTray",
-                            &u32::from(self.close_to_tray.is_checked()),
-                        )
+                        key.set_value("MinimizeToTray", &u32::from(self.close_to_tray.get()))
                     });
-                self.close_to_tray.set_checked(close_to_tray_setting());
+                self.close_to_tray.set(close_to_tray_setting());
                 result.context("Could not save your close-to-tray preference")
             }
             _ => Ok(()),

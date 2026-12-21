@@ -10,6 +10,8 @@ SteamFS mounts your Steam library as a virtual drive on Windows. Your PC runs th
 
 🎮 **Steam Library** - Browse your games and soundtracks in File Explorer or launch supported games through Steam.
 
+🧩 **DLC** - SteamFS includes licensed Windows DLC listed in the game's public depots. Steam still checks access. Remount after changing DLC selections.
+
 ⚡ **Faster launches** - SteamFS remembers which parts of a game you read during startup and downloads them in parallel the next time you play.
 
 🧠 **Adaptive RAM usage** - Set a RAM limit and SteamFS will lower it when your PC needs more memory. The download cache clears after you close the last game on the drive.
