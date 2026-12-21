@@ -1007,10 +1007,7 @@ impl Desktop {
                         }
                         if self.phase == Phase::Mounted
                             && ui
-                                .selectable_label(
-                                    !self.settings && self.library.visible,
-                                    format!("Library  ·  {}", self.games),
-                                )
+                                .selectable_label(!self.settings && self.library.visible, "Library")
                                 .clicked()
                         {
                             self.settings = false;
