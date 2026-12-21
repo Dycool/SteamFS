@@ -65,4 +65,4 @@ jobs:
         run: |
           zip -j SteamFS-windows-x64.zip SteamFS.exe
           sha256sum SteamFS-windows-x64.zip > SteamFS-windows-x64.zip.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease SteamFS-windows-x64.zip SteamFS-windows-x64.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "SteamFS $GITHUB_REF_NAME" --notes "Download SteamFS-windows-x64.zip, extract SteamFS.exe and install [WinFsp](https://winfsp.dev/rel/) before launching. See the [README](https://github.com/Dycool/SteamFS#how-to-use) for setup." SteamFS-windows-x64.zip SteamFS-windows-x64.zip.sha256
