@@ -536,7 +536,7 @@ impl Desktop {
             if let Some(t) = &self.tray {
                 for (item, label, action) in [
                     (&t.startup, "Start with Windows", Action::Startup),
-                    (&t.minimize, "Minimize to tray", Action::Minimize),
+                    (&t.close_to_tray, "Close to tray", Action::CloseToTray),
                 ] {
                     let mut enabled = item.is_checked();
                     if ui
@@ -552,8 +552,8 @@ impl Desktop {
                         }
                     }
                 }
-                ui.label(hint(if t.minimize.is_checked() {
-                    "Minimize and close both hide SteamFS in the tray."
+                ui.label(hint(if t.close_to_tray.is_checked() {
+                    "Minimize to the taskbar. Close to hide SteamFS in the tray."
                 } else {
                     "Minimize to the taskbar. Close to quit SteamFS."
                 }));
@@ -860,7 +860,7 @@ impl Desktop {
                     t.startup.set_checked(false);
                 }
             }
-            Action::Startup | Action::Minimize => {
+            Action::Startup | Action::CloseToTray => {
                 if let Some(t) = &self.tray
                     && let Err(e) = t.setting(action)
                 {
@@ -924,9 +924,6 @@ impl Desktop {
                 } else {
                     self.action(ctx, Action::Exit);
                 }
-            } else if enabled && !self.hidden && ctx.input(|i| i.viewport().minimized == Some(true))
-            {
-                self.hide(ctx);
             }
             if self.tray.as_mut().is_some_and(|t| t.instance.reopen()) {
                 self.show(ctx);
@@ -1231,11 +1228,22 @@ mod tests {
         let instance = tray::Instance::acquire(dir.path(), false).unwrap().unwrap();
         let mut d = Desktop::new(&ctx);
         let mut tray = Tray::new(&ctx, instance).unwrap();
-        tray.minimize.set_checked(true);
+        tray.close_to_tray.set_checked(true);
         tray.sync_icon().unwrap();
         assert!(tray.enabled());
         d.tray = Some(tray);
         d.phase = Phase::Mounted;
+        let mut minimized = RawInput::default();
+        minimized
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        let output = ctx.run_ui(minimized, |ui| d.tick(ui.ctx()));
+        let cmds = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(!d.hidden && !d.exiting);
+        assert!(!cmds.contains(&ViewportCommand::Visible(false)));
+        assert!(!cmds.contains(&ViewportCommand::Minimized(false)));
         let mut input = RawInput::default();
         input
             .viewports
@@ -1252,7 +1260,7 @@ mod tests {
         assert!(d.hidden && !d.stop.load(Ordering::Relaxed));
         d.action(&ctx, Action::Show);
         assert!(!d.hidden && d.phase == Phase::Mounted);
-        d.tray.as_ref().unwrap().minimize.set_checked(false);
+        d.tray.as_ref().unwrap().close_to_tray.set_checked(false);
         let close = || {
             let mut input = RawInput::default();
             input

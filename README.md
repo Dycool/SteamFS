@@ -18,7 +18,7 @@ SteamFS mounts your Steam library as a virtual drive on Windows. Your PC runs th
 
 📊 **Live stats** - Keep an eye on download speed, RAM usage, active transfers and read errors.
 
-🖥️ **System tray** - Enable **Minimize to tray** to keep your library mounted when you close the window.
+🖥️ **System tray** - Enable **Close to tray** to keep your library mounted when you close the window. Minimize always keeps SteamFS on the taskbar.
 
 > **[Download SteamFS](https://github.com/Dycool/SteamFS/releases/latest/download/SteamFS-windows-x64.zip)**
 

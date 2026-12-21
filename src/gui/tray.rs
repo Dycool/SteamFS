@@ -144,7 +144,8 @@ pub(super) fn resume() -> Option<(char, bool, usize, usize)> {
         .ok()?;
     parse_mount(&value).filter(|(_, all, _, _)| !*all)
 }
-fn minimize_setting() -> bool {
+// Keep the original registry key so upgrades preserve the tray preference.
+fn close_to_tray_setting() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(PREFS)
         .and_then(|k| k.get_value::<u32, _>("MinimizeToTray"))
@@ -202,7 +203,7 @@ pub enum Action {
     Drive,
     Library,
     Startup,
-    Minimize,
+    CloseToTray,
     Exit,
 }
 impl Action {
@@ -215,7 +216,7 @@ impl Action {
             "drive" => Self::Drive,
             "library" => Self::Library,
             "startup" => Self::Startup,
-            "minimize" => Self::Minimize,
+            "close_to_tray" => Self::CloseToTray,
             "exit" => Self::Exit,
             _ => return None,
         })
@@ -226,7 +227,7 @@ pub struct Tray {
     icon: Option<TrayIcon>,
     menu: Menu,
     actions: mpsc::Receiver<Action>,
-    pub minimize: CheckMenuItem,
+    pub close_to_tray: CheckMenuItem,
     pub startup: CheckMenuItem,
     sign: MenuItem,
     mount: MenuItem,
@@ -252,11 +253,11 @@ impl Tray {
             starts_with_windows(),
             None,
         );
-        let minimize = CheckMenuItem::with_id(
-            "minimize",
-            "Minimize to tray",
+        let close_to_tray = CheckMenuItem::with_id(
+            "close_to_tray",
+            "Close to tray",
             true,
-            minimize_setting(),
+            close_to_tray_setting(),
             None,
         );
         let exit = MenuItem::with_id("exit", "Quit SteamFS", true, None);
@@ -273,11 +274,11 @@ impl Tray {
             &unmount,
             &PredefinedMenuItem::separator(),
             &startup,
-            &minimize,
+            &close_to_tray,
             &PredefinedMenuItem::separator(),
             &exit,
         ])?;
-        let icon = minimize
+        let icon = close_to_tray
             .is_checked()
             .then(|| Self::make_icon(&menu))
             .transpose()?;
@@ -308,7 +309,7 @@ impl Tray {
             icon,
             menu,
             actions,
-            minimize,
+            close_to_tray,
             startup,
             sign,
             mount,
@@ -332,14 +333,14 @@ impl Tray {
         self.icon.is_some()
     }
     pub fn sync_icon(&mut self) -> Result<()> {
-        if self.minimize.is_checked() != self.enabled() {
+        if self.close_to_tray.is_checked() != self.enabled() {
             self.previous.clear();
-            if self.minimize.is_checked() {
+            if self.close_to_tray.is_checked() {
                 match Self::make_icon(&self.menu) {
                     Ok(icon) => self.icon = Some(icon),
                     Err(e) => {
-                        self.minimize.set_checked(false);
-                        self.setting(Action::Minimize)?;
+                        self.close_to_tray.set_checked(false);
+                        self.setting(Action::CloseToTray)?;
                         return Err(e);
                     }
                 }
@@ -359,14 +360,17 @@ impl Tray {
                 self.startup.set_checked(starts_with_windows());
                 result.context("Windows startup could not be changed")
             }
-            Action::Minimize => {
+            Action::CloseToTray => {
                 let result = RegKey::predef(HKEY_CURRENT_USER)
                     .create_subkey_with_flags(PREFS, KEY_SET_VALUE)
                     .and_then(|(key, _)| {
-                        key.set_value("MinimizeToTray", &u32::from(self.minimize.is_checked()))
+                        key.set_value(
+                            "MinimizeToTray",
+                            &u32::from(self.close_to_tray.is_checked()),
+                        )
                     });
-                self.minimize.set_checked(minimize_setting());
-                result.context("Could not save your minimize preference")
+                self.close_to_tray.set_checked(close_to_tray_setting());
+                result.context("Could not save your close-to-tray preference")
             }
             _ => Ok(()),
         }
