@@ -467,16 +467,17 @@ impl Session {
         })
     }
 
-    async fn grants(&self) -> &HashSet<u32> {
+    async fn grants(&self) -> Result<&HashSet<u32>> {
         self.grants
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let mut rx = self.packages.clone();
-                let packages = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| v.clone())
-                    .unwrap_or_default();
+                let packages =
+                    tokio::time::timeout(Duration::from_secs(12), rx.wait_for(Option::is_some))
+                        .await
+                        .context("Timed out waiting for Steam licenses. Retry the mount.")?
+                        .context("Steam disconnected before sending licenses")?
+                        .clone()
+                        .context("Missing Steam licenses")?;
                 let mut ids = HashSet::new();
                 let batches = stream::iter(
                     packages.chunks(100).map(<[_]>::to_vec).collect::<Vec<_>>(),
@@ -485,19 +486,18 @@ impl Session {
                 .buffered(4);
                 tokio::pin!(batches);
                 while let Some(result) = batches.next().await {
-                    if let Ok(info) = result {
-                        for package in info.packages.values() {
-                            ids.extend(
-                                package.key_values["appids"]
-                                    .children()
-                                    .iter()
-                                    .filter_map(|v| v.as_u32())
-                                    .filter(|id| *id != 0),
-                            );
-                        }
+                    let info = result.context("Steam license lookup failed. Retry the mount.")?;
+                    for package in info.packages.values() {
+                        ids.extend(
+                            package.key_values["appids"]
+                                .children()
+                                .iter()
+                                .filter_map(|v| v.as_u32())
+                                .filter(|id| *id != 0),
+                        );
                     }
                 }
-                ids
+                Ok(ids)
             })
             .await
     }
@@ -528,7 +528,7 @@ impl Session {
         // standalone titles from this session's package grants, never DLC.
         let extra = async {
             let known: HashSet<_> = games.iter().map(|g| g.0).collect();
-            let owned = self.grants().await;
+            let owned = self.grants().await?;
             let mut ids: Vec<_> = owned.difference(&known).copied().collect();
             ids.sort_unstable();
             let batches = stream::iter(ids.chunks(64))
@@ -536,41 +536,43 @@ impl Session {
                 .buffered(4);
             tokio::pin!(batches);
             while let Some(result) = batches.next().await {
-                if let Ok(info) = result {
-                    for (id, app) in info.apps {
-                        let common = &app.key_values["common"];
-                        let kind = common["type"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        if kind == "dlc"
-                            && let Some(parent) = common["parent"].as_u32().filter(|n| *n != 0)
-                        {
-                            self.children.write().entry(parent).or_default().insert(id);
-                            continue;
-                        }
-                        if !matches!(
-                            kind.as_str(),
-                            "music" | "application" | "game" | "demo" | "video" | "tool"
-                        ) {
-                            continue;
-                        }
-                        let Some(name) = common["name"].as_str().filter(|v| !v.is_empty()) else {
-                            continue;
-                        };
-                        let plan = Plan::parse(&app.key_values, owned);
-                        if !plan.jobs.iter().any(|j| j.selected)
-                            || (kind == "tool" && plan.executables.is_empty())
-                        {
-                            continue;
-                        }
-                        // prime() resolves separately published DLC before caching this plan.
-                        games.push((id, name.to_owned()));
+                let info = result.context("Steam catalog request failed. Retry the mount.")?;
+                for (id, app) in info.apps {
+                    let common = &app.key_values["common"];
+                    let kind = common["type"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if kind == "dlc"
+                        && let Some(parent) = common["parent"].as_u32().filter(|n| *n != 0)
+                    {
+                        self.children.write().entry(parent).or_default().insert(id);
+                        continue;
                     }
+                    if !matches!(
+                        kind.as_str(),
+                        "music" | "application" | "game" | "demo" | "video" | "tool"
+                    ) {
+                        continue;
+                    }
+                    let Some(name) = common["name"].as_str().filter(|v| !v.is_empty()) else {
+                        continue;
+                    };
+                    let plan = Plan::parse(&app.key_values, owned);
+                    if !plan.jobs.iter().any(|j| j.selected)
+                        || (kind == "tool" && plan.executables.is_empty())
+                    {
+                        continue;
+                    }
+                    // prime() resolves separately published DLC before caching this plan.
+                    games.push((id, name.to_owned()));
                 }
             }
+            Ok::<_, anyhow::Error>(())
         };
-        let _ = tokio::time::timeout(Duration::from_secs(12), extra).await;
+        tokio::time::timeout(Duration::from_secs(35), extra)
+            .await
+            .context("Steam catalog timed out. Retry the mount.")??;
         Ok(games)
     }
     pub fn restore_dlc(&self, app: u32, kv: &KeyValue) {
@@ -647,7 +649,7 @@ impl Session {
     }
     async fn release_plans(&self, ids: &[u32]) -> Result<std::collections::BTreeMap<u32, Plan>> {
         let info = self.products(ids).await?;
-        let owned = self.grants().await;
+        let owned = self.grants().await?;
         let mut plans = std::collections::BTreeMap::new();
         let mut parents = std::collections::BTreeMap::<u32, Vec<u32>>::new();
         for (app, entry) in info.apps {
@@ -1188,7 +1190,7 @@ mod tests {
                 let _ = session.prime(batch).await;
             })
             .await;
-        let owned = session.grants().await;
+        let owned = session.grants().await?;
         let selected = {
             let plans = session.plans.read();
             plans
