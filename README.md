@@ -8,7 +8,7 @@
 
 SteamFS mounts your library as a virtual drive on Windows. Your PC runs the game and streams the files it needs directly from Steam into RAM.
 
-[Download SteamFS for Windows x64](https://github.com/Dycool/SteamFS/releases/latest/download/SteamFS-windows-x64.zip)
+[Download SteamFS](https://github.com/Dycool/SteamFS/releases/latest/download/SteamFS-windows-x64.zip)
 
 ![SteamFS dashboard](assets/dashboard.png)
 
