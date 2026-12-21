@@ -575,6 +575,11 @@ impl Volume {
                 "Invalid library metadata"
             );
             let path = row.path.clone();
+            // Never restore old patch staging directories as writable
+            // overlay parents. Leave their backing records untouched.
+            if key(&path).starts_with(r"STEAMLIBRARY\STEAMAPPS\DOWNLOADING\") {
+                continue;
+            }
             if parent(&path).eq_ignore_ascii_case(r"SteamLibrary\steamapps")
                 && name(&path).to_ascii_lowercase().starts_with("appmanifest_")
                 && path.to_ascii_lowercase().ends_with(".acf")
@@ -972,6 +977,15 @@ impl Volume {
             r"{}\{exe}",
             self.game_path(dir).context("Unknown game")?
         ));
+        let app = self.roots[&key(dir)].app;
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.session.check_release(app),
+            )
+            .await
+            .context("Steam release check timed out. Retry the launch.")?
+        })?;
         let tree = self.tree.read();
         let f = tree.get(&p).context("Executable was removed")?.read();
         ensure!(

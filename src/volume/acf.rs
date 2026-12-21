@@ -253,11 +253,27 @@ pub(super) fn saved_config(db: &crate::overlay::Overlay, row: &Row) -> Option<Ke
     }
     KeyValue::parse_text(std::str::from_utf8(&bytes).ok()?).ok()
 }
+// Steam rewrites virtual manifests even when a patch cannot be staged.
+// Only reuse clean records. publish_record requires a verified depot set
+// before it can replace a pending record with a fresh installation record.
+fn clean_install(kv: &KeyValue, build: u64) -> bool {
+    kv["StateFlags"].as_u32() == Some(4)
+        && kv["AutoUpdateBehavior"].as_u32() == Some(1)
+        && kv["TargetBuildID"]
+            .as_u64()
+            .is_none_or(|id| id == 0 || id == build)
+        && ["BytesToDownload", "BytesToStage", "ScheduledAutoUpdate"]
+            .iter()
+            .all(|key| kv[*key].as_u64().unwrap_or_default() == 0)
+        && kv["StagedDepots"].children().is_empty()
+}
+
 fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &InstallRecord) -> bool {
     let Some(kv) = saved_config(db, row) else {
         return false;
     };
-    kv["appid"].as_u32() == Some(app)
+    clean_install(&kv, record.build)
+        && kv["appid"].as_u32() == Some(app)
         && kv["buildid"].as_u64() == Some(record.build)
         && kv["installdir"].as_str() == Some(record.dir.as_str())
         && crate::steam::disabled_dlc(&kv) == record.disabled
@@ -415,6 +431,27 @@ mod tests {
         info.filter(&mut games, false);
         assert_eq!(games, vec![(42, String::new())]);
         assert!(!from_libraries(&libs, "T:").unwrap().registered);
+    }
+    #[test]
+    fn pending_updates_are_not_replayed_on_remount() {
+        let parse = |flags, policy, target, extra: &str| {
+            let data = format!(
+                r#""AppState" {{ "StateFlags" "{flags}" "AutoUpdateBehavior" "{policy}" "TargetBuildID" "{target}" {extra} }}"#
+            );
+            KeyValue::parse_text(&data).unwrap()
+        };
+        assert!(clean_install(&parse(4, 1, 99, ""), 99));
+        for flags in [6, 20, 22, 516] {
+            assert!(!clean_install(&parse(flags, 1, 99, ""), 99));
+        }
+        assert!(!clean_install(&parse(4, 0, 99, ""), 99));
+        assert!(!clean_install(&parse(4, 1, 100, ""), 99));
+        for key in ["BytesToDownload", "BytesToStage", "ScheduledAutoUpdate"] {
+            assert!(!clean_install(
+                &parse(4, 1, 99, &format!(r#""{key}" "123""#)),
+                99
+            ));
+        }
     }
     #[test]
     fn writable_record_preserves_steam_edits_until_build_changes() -> Result<()> {

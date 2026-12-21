@@ -176,6 +176,16 @@ struct Plan {
     executables: Vec<String>,
 }
 impl Plan {
+    fn same_release(&self, latest: &Self) -> bool {
+        self.build == latest.build
+            && self.install == latest.install
+            && self.jobs.iter().filter(|j| j.selected).all(|j| {
+                latest
+                    .jobs
+                    .iter()
+                    .any(|new| new.id == j.id && new.gid == j.gid)
+            })
+    }
     fn set_disabled(&mut self, ids: Vec<u32>) {
         self.disabled = ids;
         for job in &mut self.jobs {
@@ -606,6 +616,25 @@ impl Session {
         }
         Ok(())
     }
+    pub async fn check_release(&self, app: u32) -> Result<()> {
+        let info = self.products(&[app]).await?;
+        let product = info
+            .apps
+            .get(&app)
+            .context("Steam could not verify the current game release. Retry the launch.")?;
+        let latest = Plan::parse(&product.key_values, self.grants().await);
+        let mounted = self
+            .plans
+            .read()
+            .get(&app)
+            .cloned()
+            .context("Missing mounted release")?;
+        ensure!(
+            mounted.same_release(&latest),
+            "Steam published a different release. Unmount and remount the library to stream it."
+        );
+        Ok(())
+    }
     pub fn install_record(&self, app: u32) -> Option<InstallRecord> {
         let plans = self.plans.read();
         let p = plans.get(&app)?;
@@ -929,6 +958,25 @@ impl Depot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_release_changes_invalidate_mounted_files() {
+        let app = KeyValue::parse_text(
+            r#""appinfo" { "depots" {
+            "branches" { "public" { "buildid" "42" } "beta" { "buildid" "55" } }
+            "1" { "manifests" { "public" { "gid" "10" } "beta" { "gid" "20" } } }
+        } }"#,
+        )
+        .unwrap();
+        let mounted = Plan::parse(&app, &HashSet::new());
+        assert_eq!((mounted.build, mounted.jobs[0].gid), (42, 10));
+        let mut next = mounted.clone();
+        assert!(mounted.same_release(&next));
+        next.build += 1;
+        assert!(!mounted.same_release(&next));
+        next.build = mounted.build;
+        next.jobs[0].gid += 1;
+        assert!(!mounted.same_release(&next));
+    }
     #[test]
     fn licensed_windows_dlc_only() {
         let kv = KeyValue::parse_text(r#""appinfo" { "depots" {
