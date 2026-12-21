@@ -29,7 +29,7 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
     );
     Ok(value)
 }
-const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | audit S: | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
+const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | audit S: [app IDs...] | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
 
 pub fn start() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -133,7 +133,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
         return Ok(());
     }
     let (app, depot, drive) = match args.as_slice() {
-        ["library" | "unmount" | "audit", d] => (None, None, *d),
+        ["library" | "unmount", d] | ["audit", d, ..] => (None, None, *d),
         ["game" | "check-game" | "preview" | "steam-library", a, d] => (Some(a.parse()?), None, *d),
         ["mount" | "check", a, b, d] => (Some(a.parse()?), Some(b.parse()?), *d),
         _ => bail!("{USAGE}"),
@@ -168,7 +168,14 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
                         .is_file()
                 })
                 .collect();
+            if args.len() > 2 {
+                ids = args[2..]
+                    .iter()
+                    .map(|s| s.parse::<u32>())
+                    .collect::<std::result::Result<_, _>>()?;
+            }
             ids.sort_unstable();
+            ids.dedup();
             let catalog: Vec<_> = games
                 .iter()
                 .map(|g| g.0)
@@ -190,7 +197,10 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
                             .install_dir(*other)
                             .is_some_and(|p| p.eq_ignore_ascii_case(&dir))
                     {
-                        println!("{id} shares {dir} with {other} {title}");
+                        println!(
+                            "{id} shares {dir} with {other} {title} (tool: {})",
+                            session.tool(*other)
+                        );
                     }
                 }
                 let status = if session.version(id).is_none_or(|v| v.is_empty()) {

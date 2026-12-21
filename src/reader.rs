@@ -121,6 +121,7 @@ struct Cache {
     pressure_cap: Option<usize>,
     trim_target: Option<usize>,
     recovery: u8,
+    pressure_samples: u8,
     items: HashMap<Vec<u8>, Entry>,
     // Predictions, low-priority archives, normal demand, protected small reads.
     // The global clock makes every key unique, including simultaneous reads.
@@ -167,9 +168,20 @@ impl Cache {
         const MIN: usize = 32 * MIB;
         let ceiling = maximum.min((total / 2).max(MIN));
         let reserve = (total / 8).clamp(512 * MIB, 4096 * MIB);
-        let safe =
-            (free.saturating_add(self.bytes).saturating_sub(reserve) / 5 * 4).clamp(MIN, ceiling);
-        let pressure = free < reserve || overcommitted;
+        let safe = (free.saturating_add(self.bytes).saturating_sub(reserve / 2) / 5 * 4)
+            .clamp(MIN, ceiling);
+        // Commit can exceed physical RAM while the working set fits easily.
+        // Confirm low headroom for three samples unless a cut is urgent.
+        let critical = free <= reserve / 4;
+        let low = free < reserve / 2 || (overcommitted && free < reserve);
+        self.pressure_samples = if critical {
+            3
+        } else if low {
+            (self.pressure_samples + 1).min(3)
+        } else {
+            0
+        };
+        let pressure = self.pressure_samples == 3;
         if pressure {
             // Cut once per episode. If available memory stays critically
             // low, cut again every five samples instead of immediately refilling.
@@ -311,6 +323,7 @@ pub struct Stats {
     pub bytes: usize,
     pub limit: usize,
     pub pressure: bool,
+    pub recovering: bool,
     pub wire: u64,
     pub hits: u64,
     pub misses: u64,
@@ -324,7 +337,11 @@ pub struct Stats {
 }
 // Acquire narrower limits first: a queued archive chunk never occupies a
 // transfer slot while waiting for permission to compete with short reads.
+// A large user transfer limit must not produce hundreds of speculative
+// downloads and decodes ahead of the first synchronous game reads.
+const MAX_SPECULATIVE: usize = 24;
 struct Transfers {
+    launch_width: usize,
     total: Arc<Semaphore>,
     shared: Arc<Semaphore>,
     archives: Arc<Semaphore>,
@@ -335,11 +352,14 @@ impl Transfers {
     fn new(n: usize) -> Self {
         let shared = n.saturating_sub((n / 8).max(2)).max(1);
         let lanes = shared.saturating_sub((n / 8).max(2)).max(1);
+        let background = lanes.min(MAX_SPECULATIVE);
         Self {
+            // Reserve part of the background capacity for near-read prediction.
+            launch_width: background.saturating_sub((background / 6).max(1)).max(1),
             total: Arc::new(Semaphore::new(n)),
             shared: Arc::new(Semaphore::new(shared)),
             archives: Arc::new(Semaphore::new(lanes)),
-            background: Arc::new(Semaphore::new(lanes)),
+            background: Arc::new(Semaphore::new(background)),
         }
     }
     async fn demand(&self, size: u64) -> Result<(Option<(Permit, Permit)>, Permit)> {
@@ -432,7 +452,8 @@ impl Reader {
         Stats {
             bytes: c.bytes,
             limit: c.budget,
-            pressure: c.pressure_cap.is_some(),
+            pressure: c.pressure_samples == 3,
+            recovering: c.pressure_cap.is_some() && c.pressure_samples < 3,
             wire: c.wire,
             hits: c.hits,
             misses: c.misses,
@@ -572,11 +593,14 @@ impl Reader {
         jobs.extend(queue);
         let count = jobs.len();
         let completed = std::sync::atomic::AtomicUsize::new(0);
-        let work = stream::iter(jobs).for_each_concurrent(self.parallel - 2, |(f, i)| {
+        let work = stream::iter(jobs).for_each_concurrent(self.transfers.launch_width, |(f, i)| {
             let completed = &completed;
             let file = &files[f];
             async move {
                 let chunk = &file.file.chunks[i];
+                if self.cache.lock().items.contains_key(&chunk.chunk_id) {
+                    return;
+                }
                 let _permit = loop {
                     if let Some(permit) = self.transfers.speculative() {
                         break permit;
@@ -731,6 +755,23 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn launch_and_demand_run_concurrently_at_every_setting() {
+        use futures::FutureExt;
+        for n in 16..=512 {
+            tokio::task::yield_now().await; // Reset the cooperative task budget between cases.
+            let t = Transfers::new(n);
+            let preload: Vec<_> = (0..t.launch_width)
+                .map(|_| t.speculative().unwrap())
+                .collect();
+            let prediction = t.speculative().unwrap();
+            let archive = t.demand(LARGE_FILE).now_or_never().unwrap().unwrap();
+            let small = t.demand(100_000).now_or_never().unwrap().unwrap();
+            assert!(preload.len() <= 20);
+            drop((archive, small, prediction, preload));
+            assert_eq!(t.total.available_permits(), n);
+        }
+    }
+    #[tokio::test]
     async fn small_demand_skips_saturated_archive_queue() -> Result<()> {
         use futures::FutureExt;
         let t = Transfers::new(16);
@@ -823,7 +864,16 @@ mod tests {
         }
         let sample =
             |c: &mut Cache, pressure| c.rebalance(128 * MIB, 8192 * MIB, 4096 * MIB, pressure);
-        sample(&mut c, true);
+        for _ in 0..5 {
+            sample(&mut c, true);
+        }
+        assert!(c.pressure_cap.is_none());
+        c.rebalance(128 * MIB, 8192 * MIB, 900 * MIB, true);
+        sample(&mut c, false);
+        assert!(c.pressure_cap.is_none());
+        for _ in 0..3 {
+            c.rebalance(128 * MIB, 8192 * MIB, 1023 * MIB, true);
+        }
         assert_eq!((c.budget, c.bytes), (64 * MIB, 32 * MIB));
         sample(&mut c, true);
         sample(&mut c, false);

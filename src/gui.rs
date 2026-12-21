@@ -679,6 +679,10 @@ impl Desktop {
                 if s.pressure {
                     ui.colored_label(WARN, "Memory pressure")
                         .on_hover_text("RAM limit reduced until memory use recovers.");
+                } else if s.recovering {
+                    ui.colored_label(FADE, "Recovering").on_hover_text(
+                        "Memory pressure has eased. The RAM limit recovers gradually.",
+                    );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(format!(

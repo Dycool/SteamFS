@@ -2,7 +2,7 @@
 
 Double-click a library title to preload, or launch directly from the dashboard. Opening a recognized game executable for execution on the drive also triggers preloading. SteamFS skips modified files and prioritizes files up to 256 KiB, then larger files below 64 MiB. Within each group, EXEs and DLLs come first. Preloading uses spare RAM without evicting existing entries. Repeated triggers within ten seconds or while a job is active are ignored.
 
-**Simultaneous chunk transfers** is a per-mount maximum. At the default 32, demand reads from files over 256 KiB can occupy up to 24 slots. Background work can also occupy up to 24. Together they can occupy up to 28, leaving four for demand reads from small files. The slider covers 16–64. The numeric field and `STEAMFS_TRANSFERS` accept 16–512.
+**Simultaneous chunk transfers** is a per-mount maximum. At the default 32, demand reads from files over 256 KiB can occupy up to 24 slots. Launch preloading runs alongside game reads, with up to 20 simultaneous launch requests. Nearby predictions can use the remaining background capacity. Combined speculative work never exceeds 24 transfers, even with a 512-slot setting. Together they can occupy up to 28, leaving four for demand reads from small files. The slider covers 16–64. The numeric field and `STEAMFS_TRANSFERS` accept 16–512.
 
 ## Memory limits
 
