@@ -1162,9 +1162,7 @@ impl Desktop {
                     } else {
                         ui.spinner();
                     }
-                    ui.label(hint(
-                        "This Windows account will remember your sign-in. Keep this code private.",
-                    ));
+                    ui.label(hint("This Windows account will remember your sign-in."));
                     if ui.button("Cancel").clicked() {
                         self.cancel();
                     }
