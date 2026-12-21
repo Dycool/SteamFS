@@ -1082,6 +1082,25 @@ fn has_children(map: &Tree, k: &str) -> bool {
         .is_some_and(|(p, _)| p.starts_with(&prefix))
 }
 
+// Win32 FindFirstFile("*") needs a first entry even in an empty subdirectory.
+// Dot entries precede every real name, including names sorting before ".".
+fn directory_start<'a>(
+    dir: &str,
+    marker: &'a str,
+    mut add: impl FnMut(&str, &str) -> Result<bool>,
+) -> Result<Option<&'a str>> {
+    if dir.is_empty() || !matches!(marker, "" | "." | "..") {
+        return Ok(Some(marker));
+    }
+    if marker.is_empty() && !add(".", dir)? {
+        return Ok(None);
+    }
+    if marker != ".." && !add("..", parent(dir))? {
+        return Ok(None);
+    }
+    Ok(Some(""))
+}
+
 // Seek past descendant ranges rather than walking every file under a game
 // for each parent query. Resume strictly after the last returned name.
 fn children<T>(
@@ -1190,6 +1209,17 @@ impl FileSystemContext for Drive {
             *entry.file_info_mut() = info;
             Ok(entry.append_to_buffer(buf, &mut pos))
         };
+        let Some(marker) = directory_start(&dir, &marker, |entry, path| {
+            let info = if entry == "." {
+                node.read().info()
+            } else {
+                self.browse(path, 0x80)?.read().info()
+            };
+            add(entry, info)
+        })?
+        else {
+            return Ok(pos);
+        };
         let complete = if let Some((root, rel)) = self.root_for(&dir)
             && let Some(index) = self.index(root).map_err(io)?
         {
@@ -1201,7 +1231,7 @@ impl FileSystemContext for Drive {
                 &*full
             };
             let mut info = node.read().info();
-            children(&list.0, &key(rel), &marker, |child| {
+            children(&list.0, &key(rel), marker, |child| {
                 info.file_attributes = if child.dir { 16 } else { 32 };
                 info.file_size = child.size;
                 info.allocation_size = child.size.next_multiple_of(4096);
@@ -1209,7 +1239,7 @@ impl FileSystemContext for Drive {
                 add(&child.path, info.clone())
             })?
         } else {
-            children(&self.tree.read(), &key(&dir), &marker, |child| {
+            children(&self.tree.read(), &key(&dir), marker, |child| {
                 let f = child.read();
                 add(&f.full, f.info())
             })?
@@ -1530,6 +1560,30 @@ mod tests {
         assert!(!super::separate_tool(true, "Standalone", &games));
     }
     use super::*;
+    #[test]
+    fn empty_directory_entries_and_page_boundaries() {
+        let mut entries = Vec::new();
+        let mut page = |marker, capacity| {
+            entries.clear();
+            let next = directory_start(r"data\saves", marker, |entry, path| {
+                if entries.len() == capacity {
+                    return Ok(false);
+                }
+                entries.push(format!("{entry}={path}"));
+                Ok(true)
+            })
+            .unwrap();
+            (next, entries.clone())
+        };
+        assert_eq!(page("", 1), (None, vec![r".=data\saves".into()]));
+        assert_eq!(page(".", 1), (Some(""), vec!["..=data".into()]));
+        assert_eq!(page("..", 1), (Some(""), vec![]));
+        assert_eq!(page("!first", 1), (Some("!first"), vec![]));
+        assert_eq!(
+            directory_start("", "", |_, _| unreachable!()).unwrap(),
+            Some("")
+        );
+    }
     #[test]
     fn directory_pages_skip_subtrees_without_losing_siblings() {
         let map = [
