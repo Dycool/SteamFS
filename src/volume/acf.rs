@@ -288,6 +288,9 @@ impl Volume {
         let Some(root) = self.roots.get(&key(dir)) else {
             return "Unavailable";
         };
+        if root.prefix.starts_with(r"SteamLibrary\steamapps\tools\") {
+            return "Separate tool folder";
+        }
         let Some(excluded) = &self.excluded else {
             return "Drive not registered";
         };
@@ -324,7 +327,10 @@ impl Volume {
         let Some(excluded) = &self.excluded else {
             return;
         };
-        if excluded.contains(&root.app) || self.shared(root).is_some() {
+        if root.prefix.starts_with(r"SteamLibrary\steamapps\tools\")
+            || excluded.contains(&root.app)
+            || self.shared(root).is_some()
+        {
             return;
         }
         let Some(mut record) = self.session.install_record(root.app) else {

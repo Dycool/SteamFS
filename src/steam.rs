@@ -165,6 +165,7 @@ pub struct InstallRecord {
 struct Plan {
     language: String,
     music: bool,
+    tool: bool,
     build: u64,
     install: String,
     jobs: Vec<Job>,
@@ -216,6 +217,9 @@ impl Plan {
             .to_owned();
         Self {
             language: "english".to_owned(),
+            tool: appinfo["common"]["type"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("tool")),
             music: appinfo["common"]["type"]
                 .as_str()
                 .is_some_and(|v| v.eq_ignore_ascii_case("music")),
@@ -498,6 +502,9 @@ impl Session {
             job.base = selected(job);
         }
         true
+    }
+    pub fn tool(&self, app: u32) -> bool {
+        self.plans.read().get(&app).is_some_and(|p| p.tool)
     }
     pub fn music(&self, app: u32) -> bool {
         self.plans.read().get(&app).is_some_and(|p| p.music)

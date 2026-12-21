@@ -89,6 +89,10 @@ fn io(e: anyhow::Error) -> FspError {
     eprintln!("Filesystem request failed: {e}");
     STATUS_IO_DEVICE_ERROR.into()
 }
+fn separate_tool(tool: bool, install: &str, games: &std::collections::HashSet<String>) -> bool {
+    tool && games.contains(&key(install))
+}
+
 pub(crate) fn folder(id: u32, title: &str) -> String {
     let title: String = title
         .chars()
@@ -591,10 +595,14 @@ impl Volume {
             r"SteamLibrary\steamapps\compatdata",
             r"SteamLibrary\steamapps\common",
             r"SteamLibrary\steamapps\music",
+            r"SteamLibrary\steamapps\tools",
             r"SteamLibrary\steamapps\downloading",
             r"SteamLibrary\steamapps\workshop",
         ] {
-            let protected = matches!(name(path), "common" | "music" | "downloading" | "workshop");
+            let protected = matches!(
+                name(path),
+                "common" | "music" | "tools" | "downloading" | "workshop"
+            );
             if let Some(node) = map.get(&key(path)) {
                 ensure!(node.read().row.kind == 1, "File conflicts with {path}");
             }
@@ -606,6 +614,15 @@ impl Volume {
                 ),
             );
         }
+        // SDKs and editors may advertise the base game's install directory.
+        // Keep their files separate so they cannot shadow game binaries.
+        let installs = self
+            .roots
+            .values()
+            .filter(|r| !self.session.tool(r.app) && !self.session.music(r.app))
+            .filter_map(|r| self.session.install_dir(r.app))
+            .map(|d| key(&d))
+            .collect();
         let mut games = self.roots.iter_mut().collect::<Vec<_>>();
         games.sort_by_key(|(_, r)| r.app);
         for (dir, r) in games {
@@ -620,7 +637,11 @@ impl Volume {
             } else {
                 "common"
             };
-            r.prefix = format!(r"SteamLibrary\steamapps\{kind}\{install}");
+            r.prefix = if separate_tool(self.session.tool(r.app), &install, &installs) {
+                format!(r"SteamLibrary\steamapps\tools\{dir}")
+            } else {
+                format!(r"SteamLibrary\steamapps\{kind}\{install}")
+            };
             let group = self.common.entry(key(&r.prefix)).or_default();
             group.push(dir.clone());
 
@@ -1501,6 +1522,13 @@ impl FileSystemContext for Drive {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn separate_only_tools_sharing_game_paths() {
+        let games = [super::key("Shared")].into_iter().collect();
+        assert!(super::separate_tool(true, "shared", &games));
+        assert!(!super::separate_tool(false, "Shared", &games));
+        assert!(!super::separate_tool(true, "Standalone", &games));
+    }
     use super::*;
     #[test]
     fn directory_pages_skip_subtrees_without_losing_siblings() {

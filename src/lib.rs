@@ -169,14 +169,31 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
                 })
                 .collect();
             ids.sort_unstable();
-            for batch in ids.chunks(64) {
+            let catalog: Vec<_> = games
+                .iter()
+                .map(|g| g.0)
+                .chain(ids.iter().copied())
+                .collect();
+            for batch in catalog.chunks(64) {
                 session.prime(batch).await?;
             }
             for id in ids {
                 let matched = local.select_installed(&session, id);
-                let status = if !games.iter().any(|g| g.0 == id) {
-                    "Outside catalog"
-                } else if session.version(id).is_none_or(|v| v.is_empty()) {
+                let dir = session.install_dir(id).unwrap_or_default();
+                if !games.iter().any(|g| g.0 == id) {
+                    println!("{id} outside catalog");
+                }
+                for (other, title) in &games {
+                    if *other != id
+                        && !dir.is_empty()
+                        && session
+                            .install_dir(*other)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&dir))
+                    {
+                        println!("{id} shares {dir} with {other} {title}");
+                    }
+                }
+                let status = if session.version(id).is_none_or(|v| v.is_empty()) {
                     "No Windows depots"
                 } else if session.install_record(id).is_none() {
                     "No supported launch or build"
