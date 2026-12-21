@@ -21,8 +21,6 @@ SteamFS mounts your Steam library as a virtual drive on Windows. Your PC runs th
 🖥️ **System tray** - Enable **Minimize to tray** to keep your library mounted when you close the window.
 
 > **[Download SteamFS](https://github.com/Dycool/SteamFS/releases/latest/download/SteamFS-windows-x64.zip)**
->
-> Windows x64 · [All releases](https://github.com/Dycool/SteamFS/releases)
 
 ![SteamFS main menu](assets/dashboard.png)
 
@@ -67,4 +65,6 @@ You'll find `steamfs.exe` in `target\release`.
 
 ## 📄 License
 
-[MIT](LICENSE)
+SteamFS is licensed under the [MIT License](LICENSE).
+
+Steam and the Steam logo are trademarks of Valve Corporation. SteamFS is an independent project and is not affiliated with or endorsed by Valve.
