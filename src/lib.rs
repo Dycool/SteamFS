@@ -443,6 +443,9 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     } else {
         Vec::new()
     };
+    if let Err(e) = lifecycle::label_drive(&drive) {
+        eprintln!("Could not set the Explorer drive label: {e}");
+    }
     host.mount(drive.clone())?;
     host.start_with_threads(32)?;
 

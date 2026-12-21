@@ -77,6 +77,21 @@ pub fn volume_prefix(drive: &str) -> String {
     format!(r"\localhost\SteamFS-{}", &drive[..1])
 }
 
+// Explorer uses the UNC share's display name for mapped drives, even when
+// the filesystem already reports a volume label. Respect manual renames.
+pub fn label_drive(drive: &str) -> std::io::Result<()> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let share = volume_prefix(drive).replace('\\', "#");
+    let path = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\#{share}");
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(path)?;
+    match key.get_value::<String, _>("_LabelFromReg") {
+        Ok(label) if !label.is_empty() => return Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    key.set_value("_LabelFromReg", &"SteamFS")
+}
+
 fn on_drive(path: &str, root: &str, unc: &str) -> bool {
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     if path
