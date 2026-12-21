@@ -459,6 +459,9 @@ impl Volume {
             if let Some(version) = self.session.version(app)
                 && let Ok(index) = if let Some(expected) = &local {
                     Index::read(&path, expected)
+                } else if self.session.has_child_depots(app) {
+                    // Retry partial listings whose DLC entitlements may have changed.
+                    Index::read(&path, &version)
                 } else {
                     Index::listing(&path, &version)
                 }

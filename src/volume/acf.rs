@@ -155,7 +155,11 @@ impl Libraries {
                 file.read_to_string(&mut text)?;
                 let kv = KeyValue::parse_text(&text)?;
                 ensure!(
-                    kv["appid"].as_u32() == Some(*app) && kv["StateFlags"].as_u32() == Some(4),
+                    // A fully installed local copy can be out of date (4 | 2)
+                    // without an active patch. Never reserve a queued, staging
+                    // or partially installed copy. Its files remain untouched.
+                    kv["appid"].as_u32() == Some(*app)
+                        && matches!(kv["StateFlags"].as_u32(), Some(4 | 6)),
                     "App {app} has a pending Steam operation. Use Not installed."
                 );
                 guards.push(file);
@@ -218,7 +222,12 @@ fn encode(
         record.dir, record.build, record.build
     );
     for &(id, gid, bytes) in &record.depots {
-        data.push_str(&format!("        \"{id}\"\n        {{\n            \"manifest\" \"{gid}\"\n            \"size\" \"{bytes}\"\n        }}\n"));
+        let owner = record
+            .owners
+            .get(&id)
+            .map(|dlc| format!("            \"dlcappid\" \"{dlc}\"\n"))
+            .unwrap_or_default();
+        data.push_str(&format!("        \"{id}\"\n        {{\n            \"manifest\" \"{gid}\"\n            \"size\" \"{bytes}\"\n{owner}        }}\n"));
     }
     data.push_str("    }\n");
     for section in ["UserConfig", "MountedConfig"] {
@@ -226,6 +235,15 @@ fn encode(
             "    \"{section}\"\n    {{\n        \"language\" \"{}\"\n",
             record.language
         ));
+        if !record.optional.is_empty() {
+            let ids = record
+                .optional
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            data.push_str(&format!("        \"OptionalDLC\" \"{ids}\"\n"));
+        }
         if !record.disabled.is_empty() {
             let ids = record
                 .disabled
@@ -277,10 +295,14 @@ fn compatible(db: &crate::overlay::Overlay, row: &Row, app: u32, record: &Instal
         && kv["buildid"].as_u64() == Some(record.build)
         && kv["installdir"].as_str() == Some(record.dir.as_str())
         && crate::steam::disabled_dlc(&kv) == record.disabled
+        && crate::steam::optional_dlc(&kv) == record.optional
         && kv["UserConfig"]["language"].as_str() == Some(record.language.as_str())
         && kv["InstalledDepots"].children().len() == record.depots.len()
         && record.depots.iter().all(|&(id, gid, _)| {
-            kv["InstalledDepots"][id.to_string().as_str()]["manifest"].as_u64() == Some(gid)
+            let dep = &kv["InstalledDepots"][id.to_string().as_str()];
+            dep["manifest"].as_u64() == Some(gid)
+                && dep["dlcappid"].as_u32().unwrap_or_default()
+                    == record.owners.get(&id).copied().unwrap_or_default()
         })
 }
 
@@ -459,6 +481,8 @@ mod tests {
         let db = crate::overlay::Overlay::open(dir.path())?;
         let mut record = InstallRecord {
             disabled: vec![42, 99],
+            optional: vec![77],
+            owners: std::collections::BTreeMap::from([(5, 77)]),
             language: "english".into(),
             build: 99,
             dir: "Sample".into(),
@@ -488,6 +512,13 @@ mod tests {
         assert!(File::open(&path).is_err());
         drop(guards);
         assert_eq!(std::fs::read_to_string(&path)?, body);
+        for (flags, allowed) in [(6, true), (20, false), (22, false), (2, false)] {
+            let modified = body.replace("\"4\"", &format!("\"{flags}\""));
+            std::fs::write(&path, &modified)?;
+            assert_eq!(l.hold(&l.installed).is_ok(), allowed);
+            assert_eq!(std::fs::read_to_string(&path)?, modified);
+        }
+        std::fs::write(&path, body)?;
         l.paths
             .get_mut(&7)
             .unwrap()
@@ -501,6 +532,8 @@ mod tests {
         let kv=KeyValue::parse_text(r#""AppState" { "appid" "7" "StateFlags" "4" "buildid" "8" "installdir" "Test" "InstalledDepots" { "9" { "manifest" "10" } } }"#).unwrap();
         let mut r = InstallRecord {
             disabled: vec![42, 99],
+            optional: vec![77],
+            owners: std::collections::BTreeMap::from([(5, 77)]),
             language: "english".into(),
             build: 8,
             dir: "Test".into(),
@@ -516,6 +549,8 @@ mod tests {
     fn complete_depot_set_only() {
         let record = InstallRecord {
             disabled: vec![42, 99],
+            optional: vec![77],
+            owners: std::collections::BTreeMap::from([(5, 77)]),
             language: "portuguese".into(),
             build: 99,
             dir: "Sample Game".into(),
@@ -537,6 +572,8 @@ mod tests {
             Some(u64::MAX)
         );
         assert_eq!(crate::steam::disabled_dlc(&kv), vec![42, 99]);
+        assert_eq!(crate::steam::optional_dlc(&kv), vec![77]);
+        assert_eq!(kv["InstalledDepots"]["5"]["dlcappid"].as_u32(), Some(77));
         assert_eq!(kv["MountedConfig"]["DisabledDLC"].as_str(), Some("42,99"));
         assert_eq!(kv["UserConfig"]["language"].as_str(), Some("portuguese"));
         assert_eq!(kv["installdir"].as_str(), Some("Sample Game"));
