@@ -397,7 +397,9 @@ impl Tray {
         let _ = icon.set_tooltip(Some(format!("SteamFS  ·  {status}")));
         self.summary.set_text(status);
         self.sign.set_enabled(idle);
-        self.sign.set_text(if app.saved {
+        self.sign.set_text(if app.saved && !app.renew {
+            "Reconnect…"
+        } else if app.saved {
             "Sign in again…"
         } else {
             "Sign in with Steam…"

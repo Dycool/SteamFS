@@ -31,9 +31,11 @@ SteamFS mounts your Steam library as a virtual drive on Windows. Your PC runs th
 ## 🚀 Quick Start
 
 1. Install [WinFsp](https://winfsp.dev/rel/). This lets Windows mount the virtual drive.
-2. Extract the ZIP, open **SteamFS.exe** and scan the QR code with Steam Guard.
+2. Extract the ZIP and open **SteamFS.exe**. Approve each account once with Steam Guard. SteamFS reconnects automatically while the authorization remains valid.
 3. Choose **Not installed** or **All games** and click **Mount library**.
 4. Once mounted, open **Library** or browse `S:\SteamLibrary\steamapps\common`.
+
+SteamFS follows the account selected in Steam. If you switch accounts with a drive mounted, unmount it first. **Forget** removes only the selected account's SteamFS login.
 
 ### How do I launch games through Steam?
 

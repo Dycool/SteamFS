@@ -25,9 +25,7 @@ pub fn home() -> Result<PathBuf> {
             .join("SteamFS"),
     )
 }
-pub fn session_path() -> Result<PathBuf> {
-    Ok(home()?.join("session.bin"))
-}
+pub mod account;
 fn qr(url: &str) {
     if let Ok(code) = qrcode::QrCode::new(url) {
         println!(
@@ -309,7 +307,8 @@ impl Session {
         // reqwest's provider-free rustls configuration needs a process provider.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let path = session_path()?;
+        let profile = account::current();
+        let path = profile.session()?;
         let renew = || {
             if let Some(tx) = events {
                 let _ = tx.send(crate::gui::Event::Renew);
@@ -375,16 +374,31 @@ impl Session {
             })?;
         let id = logon.steam_id.as_u64();
         ensure!(id != 0, "Steam did not return an account");
-        if remember {
+        if method != SignIn::Once {
+            ensure!(
+                profile.id.is_none_or(|expected| expected == id)
+                    && account::current().id.is_none_or(|active| active == id),
+                "Steam account mismatch. Switch to the matching account and retry."
+            );
+        }
+        let root = home()?;
+        let destination = account::path(&root, id);
+        if remember || (method == SignIn::Saved && path != destination) {
             let plain = Zeroizing::new(serde_json::to_vec(&std::collections::BTreeMap::from([
                 ("Account", username.as_str()),
                 ("Token", token.as_str()),
             ]))?);
-            fs::create_dir_all(home()?)?;
+            fs::create_dir_all(root.join("accounts"))?;
             let mut tmp = tempfile::NamedTempFile::new_in(home()?)?;
             tmp.write_all(&dpapi_protect(&plain)?)?;
             tmp.as_file().sync_all()?;
-            tmp.persist(path)?;
+            tmp.persist(&destination)?;
+            if path == root.join("session.bin") && path.is_file() {
+                fs::remove_file(&path)?;
+            }
+        }
+        if method != SignIn::Once {
+            let _ = fs::write(root.join("last-account"), id.to_string());
         }
         let http = reqwest::Client::builder()
             .tls_backend_rustls()

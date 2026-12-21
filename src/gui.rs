@@ -103,6 +103,9 @@ pub fn run(quiet: bool) -> Result<()> {
                 }
                 Err(e) => app.error = format!("Tray unavailable. Keep this window open. {e}"),
             }
+            if app.saved && app.phase == Phase::Idle {
+                app.start(true);
+            }
             Ok(Box::new(app))
         }),
     )
@@ -128,6 +131,11 @@ struct Desktop {
     rx: Option<mpsc::Receiver<Event>>,
     stop: Arc<AtomicBool>,
     saved: bool,
+    profile: steam::account::Account,
+    avatar: Option<TextureHandle>,
+    checked: std::time::Instant,
+    switched: bool,
+    resuming: bool,
     renew: bool,
     connection: Option<crate::Connection>,
     drive: char,
@@ -148,6 +156,29 @@ struct Desktop {
     confirm: bool,
     quit: bool,
     forget: bool,
+}
+fn avatar(ctx: &Context, profile: &steam::account::Account) -> Option<TextureHandle> {
+    let path = profile.avatar.as_ref()?;
+    if path.metadata().ok()?.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?.thumbnail(80, 80).to_rgba8();
+    Some(ctx.load_texture(
+        "Steam avatar",
+        ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        ),
+        TextureOptions::LINEAR,
+    ))
 }
 impl Desktop {
     fn new(ctx: &Context) -> Self {
@@ -207,6 +238,7 @@ impl Desktop {
             Default::default(),
         );
         let max_cap = crate::reader::ram_limit();
+        let profile = steam::account::current();
         Self {
             logo,
             tray: None,
@@ -217,7 +249,12 @@ impl Desktop {
             phase: Phase::Idle,
             rx: None,
             stop: Default::default(),
-            saved: steam::session_path().is_ok_and(|p| p.is_file()),
+            saved: profile.saved(),
+            avatar: avatar(ctx, &profile),
+            profile,
+            checked: std::time::Instant::now(),
+            switched: false,
+            resuming: false,
             renew: false,
             connection: None,
             drive: available_drives()
@@ -247,6 +284,7 @@ impl Desktop {
         if self.phase != Phase::Idle || (!sign_in && (!self.saved || self.renew || !self.driver)) {
             return;
         }
+        self.resuming = sign_in && self.saved && !self.renew;
         self.forget = false;
         self.phase = if sign_in {
             self.connection = None;
@@ -268,7 +306,9 @@ impl Desktop {
             priorities: self.priorities,
             connection: self.connection.take(),
         };
-        let args = if sign_in {
+        let args = if self.resuming {
+            vec!["resume".into()]
+        } else if sign_in {
             vec!["login".into()]
         } else {
             vec!["library".into(), format!("{}:", self.drive)]
@@ -389,7 +429,8 @@ impl Desktop {
                     self.qr = None;
                     self.rx = None;
                     self.confirm = false;
-                    self.saved = steam::session_path().is_ok_and(|p| p.is_file());
+                    self.saved = self.profile.saved();
+                    self.resuming = false;
                     self.stats = Stats::default();
                     self.speed.clear();
                     self.games = 0;
@@ -404,7 +445,16 @@ impl Desktop {
     }
     fn controls(&mut self, ui: &mut Ui) {
         ui.set_width(242.);
-        ui.label(title("Steam account", 18.));
+        if self.profile.display.is_empty() {
+            ui.label(title("Steam account", 18.));
+        } else {
+            ui.horizontal(|ui| {
+                if let Some(texture) = &self.avatar {
+                    ui.add(Image::new((texture.id(), vec2(34., 34.))).corner_radius(17));
+                }
+                ui.add(Label::new(title(&self.profile.display, 18.)).truncate());
+            });
+        }
         let idle = self.phase == Phase::Idle;
         let free = available_drives();
         if idle
@@ -414,7 +464,11 @@ impl Desktop {
             self.drive = next;
         }
         ui.add_enabled_ui(idle, |ui| {
-            ui.label(hint(if self.renew {
+            ui.label(hint(if self.switched {
+                "Unmount to switch Steam accounts"
+            } else if self.resuming {
+                "Connecting to Steam…"
+            } else if self.renew {
                 "Sign in again to continue"
             } else if self.phase == Phase::Mounted || self.connection.is_some() {
                 "Connected to Steam"
@@ -425,7 +479,9 @@ impl Desktop {
             }));
             ui.horizontal(|ui| {
                 if ui
-                    .button(if self.saved {
+                    .button(if self.saved && !self.renew {
+                        "Reconnect"
+                    } else if self.saved {
                         "Sign in again"
                     } else {
                         "Sign in with Steam"
@@ -888,6 +944,28 @@ impl Desktop {
         if self.exiting {
             return;
         }
+        if self.checked.elapsed() >= Duration::from_secs(2)
+            || self.switched && self.phase == Phase::Idle
+        {
+            self.checked = std::time::Instant::now();
+            let profile = steam::account::current();
+            self.switched = profile.id != self.profile.id;
+            if self.phase == Phase::Idle && profile != self.profile {
+                self.avatar = avatar(ctx, &profile);
+                self.profile = profile;
+                if self.switched {
+                    self.switched = false;
+                    self.connection = None;
+                    self.forget = false;
+                    self.renew = false;
+                    self.error.clear();
+                    self.saved = self.profile.saved();
+                    if self.saved {
+                        self.start(true);
+                    }
+                }
+            }
+        }
         if let Some(reason) = self
             .connection
             .as_ref()
@@ -1070,7 +1148,7 @@ impl Desktop {
                     });
                 });
             });
-        if self.phase == Phase::Signing {
+        if self.phase == Phase::Signing && !self.resuming {
             Modal::new(Id::new("login")).show(ctx, |ui| {
                 ui.set_width(318.);
                 ui.vertical_centered(|ui| {
@@ -1124,7 +1202,7 @@ impl Desktop {
                     {
                         if self.forget {
                             self.forget = false;
-                            match crate::run(vec!["logout".into()], None) {
+                            match self.profile.session().and_then(|path|{if path.try_exists()?{std::fs::remove_file(path)?;} Ok(())}) {
                                 Ok(()) => {
                                     self.connection = None;
                                     self.saved = false;
@@ -1306,6 +1384,32 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "requires a running Steam client with an avatar and an authorized SteamFS account"]
+    fn reconnect_matching_account_without_qr() {
+        let ctx = Context::default();
+        let mut d = Desktop::new(&ctx);
+        assert!(d.profile.id.is_some(), "missing account");
+        assert!(!d.profile.display.is_empty(), "missing profile");
+        assert!(d.avatar.is_some(), "missing avatar");
+        assert!(d.saved, "missing authorization");
+        d.start(true);
+        assert!(d.resuming);
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(100));
+            d.poll(&ctx);
+            assert!(d.qr.is_none());
+            if d.phase == Phase::Idle {
+                break;
+            }
+        }
+        assert!(
+            d.connection.as_ref().is_some_and(|c| c.session.connected()
+                && Some(c.session.profile.parse::<u64>().unwrap()) == d.profile.id),
+            "reconnect failed"
+        );
+        assert!(d.profile.saved());
+    }
+    #[test]
     fn dashboard_fits_window() {
         let ctx = Context::default();
         let mut desktop = Desktop::new(&ctx);
@@ -1330,7 +1434,7 @@ mod tests {
                 assert_eq!(labels.contains_key("Download WinFsp"), !driver);
                 assert!(!labels.contains_key("Read prediction"));
                 assert!(labels.contains_key(if saved {
-                    "Sign in again"
+                    "Reconnect"
                 } else {
                     "Sign in with Steam"
                 }));

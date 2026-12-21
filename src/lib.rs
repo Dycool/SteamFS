@@ -31,7 +31,31 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
 }
 const USAGE: &str = "SteamFS.exe [--tray] | login | logout | unmount S: | audit S: [app IDs...] | library S: [--qr] | game <app> S: [--qr] | steam-library <app> T: [--qr] | preview <app> T: [--qr] | mount <app> <depot> S: [--qr]\nUse check-game or check for a read-only smoke test. Use --license for the license.";
 
+fn lock_executable(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Other instances may read the image, but replacement and deletion
+    // must wait for the last running instance to exit.
+    fs::OpenOptions::new().read(true).share_mode(1).open(path)
+}
+
+#[test]
+fn executable_lock_expires_on_exit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("test.exe");
+    fs::write(&file, b"test")?;
+    let guard = lock_executable(&file)?;
+    let other = lock_executable(&file)?;
+    drop(other);
+    assert!(fs::remove_file(&file).is_err());
+    assert!(fs::rename(&file, dir.path().join("other.exe")).is_err());
+    drop(guard);
+    fs::remove_file(file)?;
+    Ok(())
+}
+
 pub fn start() -> Result<()> {
+    let _image = lock_executable(&std::env::current_exe()?)
+        .context("Cannot protect the running SteamFS executable")?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() || args == ["--tray"] {
         return gui::run(args == ["--tray"]);
@@ -96,7 +120,7 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     );
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args == ["logout"] {
-        let p = steam::session_path()?;
+        let p = steam::account::current().session()?;
         if p.try_exists()? {
             fs::remove_file(p)?;
         }
@@ -113,10 +137,15 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
             None,
         )
     };
-    if args == ["login"] {
+    if args == ["login"] || (args == ["resume"] && events.is_some()) {
+        let method = if args == ["resume"] {
+            SignIn::Saved
+        } else {
+            SignIn::Remember
+        };
         let session=rt.block_on(async{
             tokio::select! {
-                result=Session::connect(SignIn::Remember,events)=>result.map(Some),
+                result=Session::connect(method,events)=>result.map(Some),
                 _=cancelled(&stop)=>Ok(None),
                 _=tokio::time::sleep(Duration::from_secs(180))=>bail!("Sign-in timed out. Try again.")
             }
@@ -248,7 +277,15 @@ fn run(mut args: Vec<String>, mut control: Option<gui::Control>) -> Result<()> {
     let method = if qr { SignIn::Once } else { SignIn::Saved };
     let setup = async {
         let session = match connected {
-            Some(session) => session,
+            Some(session) => {
+                ensure!(
+                    steam::account::current()
+                        .id
+                        .is_none_or(|id| id.to_string() == session.profile),
+                    "Steam account changed. Retry the mount."
+                );
+                session
+            }
             None => Arc::new(Session::connect(method, events).await?),
         };
         let games = match app {
